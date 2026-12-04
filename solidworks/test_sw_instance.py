@@ -130,3 +130,31 @@ def test_settle_welcome_waits_after_ready_even_when_cold_launch_exceeded_wait_s(
     assert closed_calls[0] == 1
     assert 4242 in sw_instance._WELCOME_CLOSED
 
+
+def test_settle_welcome_raises_when_welcome_screen_refuses_to_close(monkeypatch):
+    """Guards: bug - settle_welcome() returned cleanly even if swWelcomeScreen remained open after 10 s, letting
+    import_step() hang inside LoadFile4."""
+    now = [2000.0]
+    monkeypatch.setattr(sw_instance.time, "time", lambda: now[0])
+    monkeypatch.setattr(sw_instance.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    monkeypatch.setattr(sw_instance, "_READY_AT", {5150: 2000.0})
+    monkeypatch.setattr(sw_instance, "_WELCOME_CLOSED", set())
+    monkeypatch.setattr(sw_instance, "_has_welcome", lambda pid: True)
+
+    def fake_close(pid):
+        sw_instance._WELCOME_CLOSED.add(pid)
+        return 1
+
+    monkeypatch.setattr(sw_instance, "close_welcome", fake_close)
+    with pytest.raises(RuntimeError, match="Welcome screen did not close"):
+        sw_instance.settle_welcome(5150, young_s=60, wait_s=15)
+    assert 5150 not in sw_instance._WELCOME_CLOSED
+
+
+def test_big_solve_creates_missing_parent_directory(tmp_path):
+    lock = tmp_path / "nested" / "dir" / "solve.lock"
+    with sw_instance.big_solve("nested-job", path=str(lock), timeout=5, poll=0.1):
+        assert lock.is_file()
+    assert not lock.exists()
+
+

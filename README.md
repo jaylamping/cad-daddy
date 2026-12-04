@@ -20,20 +20,38 @@ plain Markdown, and the benchmark grades results, not style.
 
 ## Start here (`joey-vm` on macOS)
 
-1. Check VM + host/oMLX RAM budget and acquire a **mandatory** VM lease (recording your thread/session ID so other agents know `joey-vm` is in use):
+1. Check VM + host/oMLX RAM budget and acquire a **mandatory** tokenized VM lease (recording your thread/session ID so other agents know `joey-vm` is in use):
    ```bash
    python3 pc/vm.py status
    python3 pc/vm.py start --profile model \
      --lease my-session --thread-id <thread-id> --harness t3-code --task "selftest"
+   # Capture the printed owner_token:
+   export CAD_VM_LEASE=my-session CAD_VM_LEASE_TOKEN=<owner_token>
    ```
 2. Run the SolidWorks self-test inside `joey-vm` (must print `PASS`; auto-refreshes your lease):
    ```bash
-   python3 pc/vm.py selftest --lease my-session
+   python3 pc/vm.py selftest
    python3 pc/vm.py lease release my-session
    ```
 3. For agents: load the relevant skill under [skills/](skills/) (`cad-vm`, `cad-model`, `cad-fea`, `cad-review`) and
    consult [playbook/README.md](playbook/README.md) for deep dives.
 4. To benchmark another model: [playbook/EVAL.md](playbook/EVAL.md#running-it-on-another-model).
+
+## Repository Boundaries & Integration (3-Repo Architecture)
+
+This repository is one of **three intentionally separate repositories**. Keep every change in the repo that owns it:
+
+| Repo | Owns | Does NOT own | Language / Toolchain |
+| --- | --- | --- | --- |
+| **`cad-daddy`** *(this repo)* | Env-agnostic SolidWorks COM/FEA execution engine (`solidworks/`), VM lifecycle & lease authority (`pc/vm.py`), detached job runner, Agent Skills (`skills/`), playbook (`playbook/`), and model benchmarks (`eval/`). | Robot part designs, product acceptance gates, or browser/phone 3D UI. | Python + pywin32 (Windows/VM) + macOS Parallels CLI |
+| **`roark`** | Humanoid robot product: Rust firmware/control, electronics, `cad/` designs of record (`.SLDPRT`, `.step`, `.stl` via Git LFS, `cad/scripts/`), product acceptance gates (`tools/cad/`), print logs, and TandemCAD defect pin files committed alongside parts. Pins a specific `cad-daddy` SHA. | Copies of `swkit`/`swfea`/`sw_instance`, model eval corpora, or web viewer builds. | Rust + product CAD scripts (calls `cad-daddy` CLI/libs) |
+| **`tandemcad`** | Browser/phone/Tauri 3D model viewer + small HTTP server over Tailscale HTTPS for tapping physical print defects in 3D model-frame coordinates `(part, sha256, anchor.p, anchor.n, severity, text, fix)` and exporting versioned JSON pin files. | SolidWorks COM automation, FEA solving, VM management, or robot product source. | TypeScript / React / Three.js (+ Tauri) |
+
+**Why three repos:** `cad-daddy` has a 42 MB+ eval corpus and Windows COM tests; `roark` has Rust firmware CI and product release cadences; `tandemcad` has a JS/Three.js/Tauri toolchain. Keeping them separate avoids coupling product PRs to SolidWorks benchmarks or web builds while sharing one clean contract:
+
+- **Interface:** CLI + Agent Skills (`cad-daddy` exposes versioned JSON + stable exit codes; NOT an MCP server as primary interface).
+- **Source of truth:** Files + Git LFS (`swkit.export()` writes mm in model frame with `swSTLDontTranslateToPositive`, so STL/STEP coordinates match TandemCAD pins 1:1; never pin a slicer-reoriented 3MF).
+- **Integration flow:** `roark` scripts build/export/verify parts using `cad-daddy` -> Joey inspects physical prints in `tandemcad` -> `tandemcad` writes SHA-256-keyed model-frame pins into `roark` -> agents fix the `roark` CAD script via `cad-daddy` and re-verify.
 
 ## Remote Windows fallback (`Joey-PC` / `holly-pc`)
 

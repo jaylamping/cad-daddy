@@ -18,6 +18,7 @@ Proven on SolidWorks 2026 (joey-vm, Joey-PC, holly-pc). Windows only: needs pywi
 import contextlib
 import math
 import os
+import struct
 import sys
 import time
 from pathlib import Path
@@ -232,15 +233,49 @@ def save_as(d, path):
         raise Failed(f'save as failed: {path} errors {e.value} warnings {w.value}')
 
 
+def _verify_export(path):
+    """Basic structural check on a newly written export before publishing it over an existing artifact."""
+    p = Path(path)
+    if not p.exists() or p.stat().st_size == 0:
+        raise Failed(f'export check failed: {p} is missing or empty')
+    ext = p.suffix.lower()
+    if ext == '.stl':
+        raw = p.read_bytes()
+        if len(raw) >= 84:
+            n = struct.unpack('<I', raw[80:84])[0]
+            if len(raw) == 84 + 50 * n:
+                if n == 0:
+                    raise Failed(f'export check failed: {p} binary STL has 0 triangles')
+                return
+        verts = sum(1 for ln in raw.decode('ascii', 'ignore').splitlines() if ln.strip().startswith('vertex'))
+        if verts == 0 or verts % 3 != 0:
+            raise Failed(f'export check failed: {p} is not a valid binary or ASCII STL')
+    elif ext in ('.step', '.stp'):
+        raw = p.read_bytes()
+        if b'ISO-10303-21' not in raw[:1024] or b'END-ISO-10303-21' not in raw[-1024:]:
+            raise Failed(f'export check failed: {p} is missing ISO-10303-21 header/footer')
+
+
 def export(sw, d, path):
-    """Export the part to .step or .stl by its extension, with the house options (put back afterwards), and check the file landed."""
+    """Export the part to .step or .stl by its extension, with the house options (put back afterwards), and publish atomically."""
+    p = Path(path)
+    sw.ActivateDoc3(call(d, 'GetTitle'), False, 0, L())
+    d.ClearSelection2(True)
     d.ForceRebuild3(False)
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    if os.path.exists(path):
-        os.remove(path)
-    with export_prefs(sw):
-        save_as(d, path)
-    log('exported', path, os.path.getsize(path), 'bytes')
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f'{p.stem}.__tmp_{os.getpid()}_{time.time_ns()}{p.suffix}')
+    try:
+        with export_prefs(sw):
+            save_as(d, tmp)
+        _verify_export(tmp)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    log('exported', p, p.stat().st_size, 'bytes')
 
 
 def close(sw, d):

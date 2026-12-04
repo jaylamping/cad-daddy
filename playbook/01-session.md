@@ -9,18 +9,21 @@ The rules themselves live in [RULES.md](../solidworks/RULES.md), [cad-workstatio
    11 VM (`joey-vm`), managed from macOS with `pc/vm.py` (see [cad_daddy.toml](../cad_daddy.toml) for RAM/CPU profiles).
    Remote Windows workstations (`Joey-PC`, `holly-pc`) are fallbacks when away from the MacBook.
 
-   **Maintaining a VM lease is mandatory, not optional.** Every model/agent interacting with `joey-vm` must acquire a
-   lease carrying its originating `--thread-id` (T3 Code thread ID or harness session ID) in the shared lease folder
-   (`~/.cad-daddy/vm-leases/` on macOS = `Z:\.cad-daddy\vm-leases\` inside `joey-vm`). `pc/vm.py exec` and
-   `pc/vm.py selftest` require `--lease <id>` (auto-refreshing the heartbeat), and `pc/vm.py stop` refuses while any
-   other active lease exists—printing each holder's `thread_id` and `harness` so you can directly confirm whether that
+   **Maintaining a tokenized VM lease is mandatory, not optional.** Every model/agent interacting with `joey-vm` must
+   acquire a lease carrying its originating `--thread-id` (T3 Code thread ID or harness session ID) in the shared lease
+   folder (`~/.cad-daddy/vm-leases/` on macOS = `Z:\.cad-daddy\vm-leases\` inside `joey-vm`). Acquiring returns an
+   `owner_token` and `generation`; pass `--lease <id> --token <token>` (or export `CAD_VM_LEASE` and
+   `CAD_VM_LEASE_TOKEN`). `pc/vm.py exec` and `pc/vm.py selftest` require both and auto-refresh the heartbeat.
+   `pc/vm.py stop` enters a draining barrier and refuses while any other active lease or SolidWorks process exists (or
+   if guest tools are unreachable), printing each holder's `thread_id` and `harness` so you can confirm whether that
    thread is still working before shutting down or resizing the VM.
 
    ```bash
    python3 pc/vm.py status                 # check VM state, host/oMLX RAM budget, and active leases
    python3 pc/vm.py start --profile model \
      --lease <id> --thread-id <t3-thread-id> --harness t3-code --task "<what>"
-   python3 pc/vm.py exec --lease <id> -- powershell.exe -NoProfile -Command "..."
+   export CAD_VM_LEASE=<id> CAD_VM_LEASE_TOKEN=<token-from-start>
+   python3 pc/vm.py exec -- powershell.exe -NoProfile -Command "..."
    python3 pc/vm.py lease release <id>     # or: python3 pc/vm.py stop --release-lease <id>
    ```
    Ensure keep-awake is running so macOS does not throttle the VM when unattended:

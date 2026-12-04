@@ -31,13 +31,23 @@ import win32con
 import win32gui
 import win32process
 
+_PC_DIR = Path(__file__).resolve().parents[1] / "pc"
+if str(_PC_DIR) not in sys.path:
+    sys.path.insert(0, str(_PC_DIR))
+try:
+    from config import heavy_lock_from_config as _heavy_lock_from_config  # noqa: E402
+
+    _DEFAULT_SOLVE_LOCK = str(_heavy_lock_from_config())
+except Exception:  # noqa: BLE001 - keep sw_instance importable even if copied standalone
+    _DEFAULT_SOLVE_LOCK = r"C:\Temp\cad-daddy\fea_solve.lock"
+
 EXE = r"C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\SLDWORKS.exe"
 SIM_DLL = r"C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\Simulation\cosworks.dll"
 SIM_DIR = os.path.normcase(os.path.dirname(SIM_DLL))
 LOCK = os.path.join(tempfile.gettempdir(), "sw_instance_launch.lock")
 SOLVERS = ("cwanalysisproc.exe", "star.exe")
 STALL_S = 180  # a call out this long with SolidWorks idle is written up (stall_watch)
-SOLVE_LOCK = r"C:\joe\.fea_solve.lock"  # one large solve at a time on the CAD workstation (RULES.md, rule 6)
+SOLVE_LOCK = _DEFAULT_SOLVE_LOCK  # one large solve at a time on the CAD workstation (RULES.md, rule 6)
 
 
 class _LaunchLock:
@@ -380,9 +390,19 @@ def settle_welcome(pid, young_s=60, wait_s=15):
             gone = time.time() + 10
             while time.time() < gone and _has_welcome(pid):
                 time.sleep(0.25)
+            if _has_welcome(pid):
+                _WELCOME_CLOSED.discard(pid)
+                raise RuntimeError(
+                    f"SolidWorks PID {pid}: Welcome screen did not close within 10 s; refusing to proceed"
+                )
             time.sleep(1)
             return closed
         if time.time() >= deadline:
+            if _has_welcome(pid):
+                _WELCOME_CLOSED.discard(pid)
+                raise RuntimeError(
+                    f"SolidWorks PID {pid}: Welcome screen still open after {wait_s} s; refusing to proceed"
+                )
             return closed
         time.sleep(0.25)
 
@@ -1486,40 +1506,57 @@ class big_solve:  # noqa: N801 - reads as a verb at the call site: `with big_sol
     milliseconds and the cost is two large solves at once, which is what happened without the lock.
     """
 
-    def __init__(self, owner, path=SOLVE_LOCK, timeout=6 * 3600, poll=15):
-        self.owner, self.path, self.timeout, self.poll = str(owner), path, timeout, poll
+    def __init__(self, owner, path=None, timeout=6 * 3600, poll=15):
+        self.owner = str(owner)
+        self.path = str(SOLVE_LOCK if path is None else path)
+        self.timeout, self.poll = timeout, poll
 
     def __enter__(self):
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        mutex_path = f"{self.path}.mutex"
         mine = f"{self.owner}\n{os.getpid()}\n{_started(os.getpid())!r}\n{time.strftime('%Y-%m-%dT%H:%M:%S%z')}\n"
         end = time.time() + self.timeout
         while True:
-            try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                holder = _solve_lock_holder(self.path)
-                if holder is None:
-                    try:
-                        os.remove(self.path)
-                        continue
-                    except FileNotFoundError:
-                        continue
-                    except OSError:
-                        holder = "a lock left behind that cannot be removed"
-                if time.time() > end:
-                    raise TimeoutError(f"large-solve lock {self.path} still held after {self.timeout} s by: {holder}") from None
-                time.sleep(self.poll)
-                continue
-            with os.fdopen(fd, "w") as f:
-                f.write(mine)
-            self.mine = mine
-            return self
+            holder = None
+            with _LaunchLock(timeout=min(30, max(5, self.timeout)), path=mutex_path, what="large-solve lock"):
+                try:
+                    fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                except FileExistsError:
+                    holder = _solve_lock_holder(self.path)
+                    if holder is None:
+                        try:
+                            os.remove(self.path)
+                        except FileNotFoundError:
+                            pass
+                        except OSError:
+                            holder = "a lock left behind that cannot be removed"
+                        else:
+                            try:
+                                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                            except FileExistsError:
+                                holder = _solve_lock_holder(self.path) or "(being written)"
+                            else:
+                                with os.fdopen(fd, "w") as f:
+                                    f.write(mine)
+                                self.mine = mine
+                                return self
+                else:
+                    with os.fdopen(fd, "w") as f:
+                        f.write(mine)
+                    self.mine = mine
+                    return self
+            if time.time() > end:
+                raise TimeoutError(f"large-solve lock {self.path} still held after {self.timeout} s by: {holder}") from None
+            time.sleep(self.poll)
 
     def __exit__(self, *exc):
+        mutex_path = f"{self.path}.mutex"
         try:
-            with open(self.path) as f:
-                ours = f.read() == self.mine
-            if ours:
-                os.remove(self.path)
+            with _LaunchLock(timeout=30, path=mutex_path, what="large-solve lock"):
+                with open(self.path) as f:
+                    ours = f.read() == self.mine
+                if ours:
+                    os.remove(self.path)
         except OSError:
             pass
 
