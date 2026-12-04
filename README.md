@@ -14,10 +14,11 @@ job runner, HTTP bridge, and STL inspector have zero SolidWorks lock-in).
 | Folder / File | What it holds |
 | --- | --- |
 | [cad_daddy.toml](cad_daddy.toml) | Generic defaults for profiles, lock/claims/log paths, backend/server settings, printer limits, and material presets (`PETG`, `STEEL`, `BRASS`, `AL6061`, `PA_CF`). Personal overrides go in `~/.cad-daddy.toml` (see [cad_daddy.example.toml](cad_daddy.example.toml)). |
-| [pc/](pc/) | CAD-agnostic orchestration core: `cli.py` (unified `cad` CLI + `cad contract --json`), `backends.py` (`parallels` / `local` / `http`), `jobs.py` + `job_runner.py` (detached runner with auto-lease heartbeat + `events.jsonl`), `server.py` (bearer-authed `/v1` HTTP bridge), `tunnel.py` (optional Tailscale Serve helper), `reviews.py` (TandemCAD Schema 2 `cad review` CLI), `friction.py` + `daily_audit.py` (read-only telemetry & watermark-fenced daily audit), `vm.py` (tokenized VM leases & host RAM budget), `config.py`, `keepawake.py` + `keepawake_mac.sh`, `capped.py`, `claims.py`, `sw_watch.py`, `run_metrics.py`, `metrics_table.py` |
-| [solidworks/](solidworks/) | First production CAD kernel adapter: `swkit.py` (modelling), `swfea.py` (static + contact studies, `judge()`), `sheet.py` (CAD-agnostic 8-view STL picture sheets, `inside()`, `loft_twist()`, `printability()`), `sw_instance.py` (per-job isolated instances + keeper), `sw_kill.py` (safe cleanup), `selftest.py` (194 checks against hand answers), [RULES.md](solidworks/RULES.md) |
+| [pc/](pc/) | CAD-agnostic orchestration core: `cli.py` (unified `cad` CLI + `cad contract --json`), `backends.py` (`parallels` / `local` / `http`), `jobs.py` + `job_runner.py` (detached runner with auto-lease heartbeat + `events.jsonl`), `server.py` (bearer-authed `/v1` HTTP bridge), `tunnel.py` (optional Tailscale Serve helper), `reviews.py` (TandemCAD Schema 2 `cad review` CLI), `friction.py` + `daily_audit.py` (read-only telemetry & watermark-fenced daily audit), `vm.py` (tokenized VM leases & host RAM budget), `cadjob.py` (pipeline job open/close/metrics), `config.py`, `keepawake.py` + `keepawake_mac.sh`, `capped.py`, `claims.py`, `sw_watch.py`, `run_metrics.py`, `metrics_table.py` |
+| [solidworks/](solidworks/) | First production CAD kernel adapter: `swkit.py` (modelling), `swfea.py` (static + contact studies, `judge()`, per-solver `node_limit()`), `sheet.py` (CAD-agnostic 8-view STL picture sheets, `inside()`, `loft_twist()`, `printability()`), `sw_instance.py` (per-job isolated instances + keeper), `sw_kill.py` (safe cleanup), `selftest.py` (194 checks against hand answers), [RULES.md](solidworks/RULES.md) |
 | [skills/](skills/) | Compact, task-scoped Agent Skills (`cad-vm`, `cad-model`, `cad-fea`, `cad-review`, `cad-audit`) |
-| [playbook/](playbook/README.md) | Detailed SolidWorks/FEA engineering reference pages and [EVAL.md](playbook/EVAL.md) |
+| [skill/](skill/SKILL.md) | Pipeline `cad-daddy` skill entry point for SolidWorks part requests |
+| [playbook/](playbook/README.md) | Detailed SolidWorks/FEA engineering reference pages (session, COM, modelling, export, FEA, judgment, pipeline) and [EVAL.md](playbook/EVAL.md) |
 | [eval/](eval/) | Four task sets (routine, depth, design sense, stress) and graded multi-model runs |
 
 ## Start here
@@ -51,6 +52,11 @@ cad contract --json                           # complete machine-readable CLI, e
    ```
 4. For agents: run `cad contract --json`, load the relevant skill under [skills/](skills/) (`cad-vm`, `cad-model`, `cad-fea`, `cad-review`), and consult [playbook/README.md](playbook/README.md) for deep dives.
 5. To benchmark another model: [playbook/EVAL.md](playbook/EVAL.md#running-it-on-another-model).
+
+## Contributing
+
+Work on a branch and open a PR. Commits and PR descriptions describe the change only, and nothing in the repo carries AI
+or tool attribution: the rule, and the check that enforces it, are in [CLAUDE.md](CLAUDE.md).
 
 ## Repository Boundaries & Integration (3-Repo Architecture)
 
