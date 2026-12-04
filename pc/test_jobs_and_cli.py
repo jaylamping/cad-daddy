@@ -286,7 +286,8 @@ def test_windows_python_helpers_and_parallels_pythonw_launch(tmp_path: Path, mon
     assert job_runner._windows_console_python(str(pyw_exe), _is_nt=True) == str(py_exe)
     assert job_runner._windows_console_python(str(py_exe), _is_nt=True) == str(py_exe)
 
-    # ParallelsBackend.submit_job should prefer pythonw (reading runner_detach.pid) and fall back to cmd.exe.
+    # ParallelsBackend.submit_job should prefer System32 wscript.exe (writing launch.vbs & reading runner_detach.pid)
+    # and fall back to cmd.exe when wscript fails.
     logs_dir = tmp_path / "logs"
     scratch_dir = tmp_path / "scratch"
     leases_dir = tmp_path / "leases"
@@ -304,9 +305,9 @@ def test_windows_python_helpers_and_parallels_pythonw_launch(tmp_path: Path, mon
 
     def fake_prlctl(*args: str, check: bool = True, capture: bool = True):
         calls.append(args)
-        if args[3] == "pythonw":
-            # Simulate pythonw runner writing runner_detach.pid
+        if args[3] == "wscript.exe":
             jdirs = sorted((logs_dir / "jobs").iterdir())
+            assert (jdirs[-1] / "launch.vbs").is_file()
             (jdirs[-1] / "runner_detach.pid").write_text("4242\n", encoding="utf-8")
             return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
         return subprocess.CompletedProcess(list(args), 0, stdout="9999\n", stderr="")
@@ -318,15 +319,15 @@ def test_windows_python_helpers_and_parallels_pythonw_launch(tmp_path: Path, mon
     mf, created = be.submit_job(script=str(script), lease_id="test-pw", owner_token=lease["owner_token"])
     assert created is True
     assert len(calls) == 1
-    assert calls[0][3] == "pythonw"
+    assert calls[0][3] == "wscript.exe"
     assert mf["runner_pid"] == 4242
 
-    # Fallback to cmd.exe when pythonw returns non-zero
+    # Fallback to cmd.exe when wscript.exe returns non-zero
     calls.clear()
 
     def fake_prlctl_fallback(*args: str, check: bool = True, capture: bool = True):
         calls.append(args)
-        if args[3] == "pythonw":
+        if args[3] == "wscript.exe":
             return subprocess.CompletedProcess(list(args), 1, stdout="", stderr="not found")
         return subprocess.CompletedProcess(list(args), 0, stdout="5353\n", stderr="")
 
@@ -334,6 +335,6 @@ def test_windows_python_helpers_and_parallels_pythonw_launch(tmp_path: Path, mon
     mf2, created2 = be.submit_job(script=str(script), lease_id="test-pw", owner_token=lease["owner_token"])
     assert created2 is True
     assert len(calls) == 2
-    assert calls[0][3] == "pythonw"
+    assert calls[0][3] == "wscript.exe"
     assert calls[1][3] == "cmd.exe"
     assert mf2["runner_pid"] == 5353

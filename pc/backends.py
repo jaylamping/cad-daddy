@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -376,27 +377,44 @@ class ParallelsBackend:
         guest_job_dir = jobs.to_guest_path(str(jobs.job_dir(self.logs_dir, job_id)), share_drive=self.share_drive)
         guest_runner = f"{guest_repo}\\pc\\job_runner.py"
 
-        # Spawn job_runner.py detached in the logged-in user session via pythonw (GUI subsystem: zero Windows Terminal
-        # popups, fast, no CLIXML, never Session 0), falling back to cmd.exe if pythonw is not on PATH.
+        # Spawn job_runner.py detached in the logged-in user session via System32 wscript.exe (GUI subsystem: zero
+        # Windows Terminal popups, always on system PATH unlike user-installed pythonw, and WshShell.Run expands user
+        # PATH with SW_HIDE=0), falling back to cmd.exe only if wscript fails or never produces runner_detach.pid.
+        jdir = jobs.job_dir(self.logs_dir, job_id)
+        pid_file = jdir / "runner_detach.pid"
+        vbs_file = jdir / "launch.vbs"
+        vbs_args = f'""{guest_runner}"" --detach --job-dir ""{guest_job_dir}"" --logs-dir ""{guest_logs_dir}""'
+        vbs_file.write_text(
+            "On Error Resume Next\n"
+            'Set sh = CreateObject("WScript.Shell")\n'
+            f'rc = sh.Run("pythonw {vbs_args}", 0, True)\n'
+            "If Err.Number <> 0 Or rc <> 0 Then\n"
+            "  Err.Clear\n"
+            f'  sh.Run "python {vbs_args}", 0, True\n'
+            "End If\n",
+            encoding="utf-8",
+        )
+        guest_vbs = f"{guest_job_dir}\\launch.vbs"
         res = vm._prlctl(
             "exec",
             self.vm_name,
             "--current-user",
-            "pythonw",
-            guest_runner,
-            "--detach",
-            "--job-dir",
-            guest_job_dir,
-            "--logs-dir",
-            guest_logs_dir,
+            "wscript.exe",
+            "//B",
+            "//NoLogo",
+            guest_vbs,
             check=False,
         )
-        if res.returncode != 0:
+        if res.returncode == 0:
+            deadline = time.monotonic() + 5.0
+            while not pid_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.1)
+        if res.returncode != 0 or not pid_file.is_file():
             cmd_line = f'python "{guest_runner}" --detach --job-dir "{guest_job_dir}" --logs-dir "{guest_logs_dir}"'
             res = vm._prlctl("exec", self.vm_name, "--current-user", "cmd.exe", "/c", cmd_line, check=False)
         if res.returncode != 0:
             try:
-                (jobs.job_dir(self.logs_dir, job_id) / ".lease_token").unlink(missing_ok=True)
+                (jdir / ".lease_token").unlink(missing_ok=True)
             except OSError:
                 pass
             err = (res.stderr or res.stdout or f"prlctl exit {res.returncode}").strip()
@@ -404,7 +422,6 @@ class ParallelsBackend:
             raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {err}", exit_code=EXIT_UNAVAILABLE)
 
         pid_txt = ""
-        pid_file = jobs.job_dir(self.logs_dir, job_id) / "runner_detach.pid"
         if pid_file.is_file():
             try:
                 pid_txt = pid_file.read_text(encoding="utf-8").strip()
