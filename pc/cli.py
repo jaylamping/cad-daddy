@@ -38,12 +38,14 @@ from backends import (  # noqa: E402
 )
 from config import git_sha, load_config, logs_dir_from_config, vm_leases_dir_from_config  # noqa: E402
 from jobs import SCHEMA_VERSION, TERMINAL_STATES  # noqa: E402
+import daily_audit  # noqa: E402
+import friction  # noqa: E402
 import reviews  # noqa: E402
 import server  # noqa: E402
 import tunnel  # noqa: E402
 import vm  # noqa: E402
 
-CONTRACT_VERSION = "1.1"
+CONTRACT_VERSION = "1.2"
 
 EXIT_CODES = {
     "0": "Success (command or waited job succeeded).",
@@ -121,6 +123,8 @@ def build_contract(cfg: dict[str, Any]) -> dict[str, Any]:
             "cad job cancel <job_id> [--reason ...] [--json]": "Request cooperative cancellation of a running or queued detached job.",
             "cad inspect <stl> [sheet.py args...]": "Render 8-view picture sheet, printability check, or mesh diff via solidworks/sheet.py.",
             "cad review <list|show|claim|reply|propose|suggest> [--workspace .] [--json]": "Read and reply to TandemCAD Schema 2 3D review pins in .tandemcad/reviews/ (human-only fixed/wontfix enforced).",
+            "cad friction [--since-hours 24] [--runs-root DIR] [--fail-on-findings] [--json]": "Read-only telemetry summary of failures, lost jobs, stalls, duration regressions, and lease issues (zero VM wakeups).",
+            "cad audit [--since-hours 24] [--watermark-file FILE] [--dry-run] [--write-brief FILE] [--fail-on-findings] [--json]": "Watermark-fenced incremental log audit emitting a sanitized markdown brief for impartial draft PRs (zero VM wakeups).",
             "cad serve [--host 127.0.0.1] [--port 8443] [--cors-origin <url>]": "Expose the versioned /v1 HTTP JSON API (bearer-token authenticated).",
             "cad tunnel <status|up|down> [--port 8443] [--path /cad]": "Optional Tailscale Serve HTTPS helper for `cad serve` (removes only its own route on `down`).",
         },
@@ -576,6 +580,81 @@ def _dispatch_remote_vm_lease(be: HttpBackend, rest: list[str], *, as_json: bool
     return EXIT_USAGE
 
 
+def _cmd_friction(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    as_json = bool(getattr(args, "json", False))
+    logs_dir = Path(args.logs_dir).expanduser() if args.logs_dir else logs_dir_from_config(cfg)
+    leases_dir = Path(args.leases_dir).expanduser() if args.leases_dir else vm_leases_dir_from_config(cfg)
+    runs_roots = [Path(r).expanduser() for r in (args.runs_root or [])]
+    try:
+        report = friction.analyze_friction(
+            logs_dir=logs_dir,
+            leases_dir=leases_dir,
+            runs_roots=runs_roots or None,
+            since_hours=float(args.since_hours),
+        )
+    except (ValueError, OSError) as exc:
+        if as_json:
+            _emit({"ok": False, "error": str(exc), "exit_code": EXIT_ERROR}, as_json=True)
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    _emit(report, as_json=as_json, text=friction.format_friction_text(report))
+    if args.fail_on_findings and report.get("actionable"):
+        return EXIT_ERROR
+    return EXIT_OK
+
+
+def _cmd_audit(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    as_json = bool(getattr(args, "json", False))
+    logs_dir = Path(args.logs_dir).expanduser() if args.logs_dir else logs_dir_from_config(cfg)
+    leases_dir = Path(args.leases_dir).expanduser() if args.leases_dir else vm_leases_dir_from_config(cfg)
+    wm_path = Path(args.watermark_file).expanduser() if args.watermark_file else None
+    runs_roots = [Path(r).expanduser() for r in (args.runs_root or [])]
+    brief_path = Path(args.write_brief).expanduser() if args.write_brief else None
+    if brief_path is not None and (brief_path.is_symlink() or brief_path.parent.is_symlink()):
+        msg = f"Refusing symlinked brief path: {brief_path}"
+        if as_json:
+            _emit({"ok": False, "error": msg, "exit_code": EXIT_USAGE}, as_json=True)
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        result = daily_audit.run_daily_audit(
+            logs_dir=logs_dir,
+            leases_dir=leases_dir,
+            runs_roots=runs_roots or None,
+            watermark_file=wm_path,
+            since_hours=float(args.since_hours),
+            dry_run=bool(args.dry_run),
+        )
+        if brief_path is not None and result.get("actionable"):
+            brief_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = brief_path.with_name(f".{brief_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+            tmp.write_text(result["brief_markdown"], encoding="utf-8")
+            os.replace(tmp, brief_path)
+            result["brief_written"] = str(brief_path)
+    except (ValueError, OSError, TimeoutError) as exc:
+        code = EXIT_BUSY if isinstance(exc, TimeoutError) else EXIT_ERROR
+        if as_json:
+            _emit({"ok": False, "error": str(exc), "exit_code": code}, as_json=True)
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return code
+
+    if as_json:
+        _emit(result, as_json=True)
+    elif result.get("actionable"):
+        print(result["brief_markdown"], end="")
+    elif not result.get("new_activity"):
+        print(f"cad audit: quiet (no new logs since {result['window']['since_iso']})")
+    else:
+        print(friction.format_friction_text(result))
+
+    if args.fail_on_findings and result.get("actionable"):
+        return EXIT_ERROR
+    return EXIT_OK
+
+
 def _extract_leading_globals(raw: list[str]) -> tuple[dict[str, Any], list[str]]:
     """Peel leading global flags (--json, --backend, --endpoint, --api-token, --vm) before subcommand dispatch."""
     g: dict[str, Any] = {"json": False, "backend": "", "endpoint": "", "api_token": "", "vm": None}
@@ -754,6 +833,31 @@ def build_parser(cfg: dict[str, Any]) -> argparse.ArgumentParser:
     p_tup.add_argument("--path", default=argparse.SUPPRESS, help="Mount path for `tailscale serve` (default /cad)")
     tsub.add_parser("down", parents=[common], help="Remove ONLY cad-daddy's recorded Tailscale Serve route")
 
+    p_fric = sub.add_parser(
+        "friction",
+        parents=[common],
+        help="Read-only friction & regression summary over host logs (zero VM wakeups)",
+    )
+    p_fric.add_argument("--since-hours", type=float, default=friction.DEFAULT_SINCE_HOURS, help="Lookback window in hours (default 24)")
+    p_fric.add_argument("--logs-dir", default="", help="Override logs directory (default from config)")
+    p_fric.add_argument("--leases-dir", default="", help="Override VM leases directory (default from config)")
+    p_fric.add_argument("--runs-root", action="append", default=[], help="Optional root folder(s) to scan for runs.log")
+    p_fric.add_argument("--fail-on-findings", action="store_true", help="Exit 1 when actionable findings exist")
+
+    p_aud = sub.add_parser(
+        "audit",
+        parents=[common],
+        help="Watermark-fenced incremental daily log audit (zero VM wakeups)",
+    )
+    p_aud.add_argument("--since-hours", type=float, default=friction.DEFAULT_SINCE_HOURS, help="Initial lookback window on first run (default 24)")
+    p_aud.add_argument("--logs-dir", default="", help="Override logs directory (default from config)")
+    p_aud.add_argument("--leases-dir", default="", help="Override VM leases directory (default from config)")
+    p_aud.add_argument("--watermark-file", default="", help="Override watermark state JSON path")
+    p_aud.add_argument("--runs-root", action="append", default=[], help="Optional root folder(s) to scan for runs.log")
+    p_aud.add_argument("--dry-run", action="store_true", help="Audit without advancing the watermark")
+    p_aud.add_argument("--write-brief", default="", help="Write markdown audit brief to path when actionable")
+    p_aud.add_argument("--fail-on-findings", action="store_true", help="Exit 1 when actionable findings exist")
+
     sub.add_parser("vm", help="Manage local Parallels CAD VM and mandatory tokenized leases (delegates to pc/vm.py)")
     sub.add_parser("inspect", help="STL picture sheets, printability, and mesh diff (delegates to solidworks/sheet.py)")
 
@@ -829,6 +933,10 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_job(cfg, args)
         if args.cmd == "review":
             return _cmd_review(args)
+        if args.cmd == "friction":
+            return _cmd_friction(cfg, args)
+        if args.cmd == "audit":
+            return _cmd_audit(cfg, args)
         if args.cmd == "serve":
             return _cmd_serve(cfg, args)
         if args.cmd == "tunnel":

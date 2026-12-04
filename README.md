@@ -14,9 +14,9 @@ job runner, HTTP bridge, and STL inspector have zero SolidWorks lock-in).
 | Folder / File | What it holds |
 | --- | --- |
 | [cad_daddy.toml](cad_daddy.toml) | Generic defaults for profiles, lock/claims/log paths, backend/server settings, printer limits, and material presets (`PETG`, `STEEL`, `BRASS`, `AL6061`, `PA_CF`). Personal overrides go in `~/.cad-daddy.toml` (see [cad_daddy.example.toml](cad_daddy.example.toml)). |
-| [pc/](pc/) | CAD-agnostic orchestration core: `cli.py` (unified `cad` CLI + `cad contract --json`), `backends.py` (`parallels` / `local` / `http`), `jobs.py` + `job_runner.py` (detached runner with auto-lease heartbeat + `events.jsonl`), `server.py` (bearer-authed `/v1` HTTP bridge), `tunnel.py` (optional Tailscale Serve helper), `vm.py` (tokenized VM leases & host RAM budget), `config.py`, `keepawake.py` + `keepawake_mac.sh`, `capped.py`, `claims.py`, `sw_watch.py`, `run_metrics.py`, `metrics_table.py` |
+| [pc/](pc/) | CAD-agnostic orchestration core: `cli.py` (unified `cad` CLI + `cad contract --json`), `backends.py` (`parallels` / `local` / `http`), `jobs.py` + `job_runner.py` (detached runner with auto-lease heartbeat + `events.jsonl`), `server.py` (bearer-authed `/v1` HTTP bridge), `tunnel.py` (optional Tailscale Serve helper), `reviews.py` (TandemCAD Schema 2 `cad review` CLI), `friction.py` + `daily_audit.py` (read-only telemetry & watermark-fenced daily audit), `vm.py` (tokenized VM leases & host RAM budget), `config.py`, `keepawake.py` + `keepawake_mac.sh`, `capped.py`, `claims.py`, `sw_watch.py`, `run_metrics.py`, `metrics_table.py` |
 | [solidworks/](solidworks/) | First production CAD kernel adapter: `swkit.py` (modelling), `swfea.py` (static + contact studies, `judge()`), `sheet.py` (CAD-agnostic 8-view STL picture sheets, `inside()`, `loft_twist()`, `printability()`), `sw_instance.py` (per-job isolated instances + keeper), `sw_kill.py` (safe cleanup), `selftest.py` (194 checks against hand answers), [RULES.md](solidworks/RULES.md) |
-| [skills/](skills/) | Compact, task-scoped Agent Skills (`cad-vm`, `cad-model`, `cad-fea`, `cad-review`) |
+| [skills/](skills/) | Compact, task-scoped Agent Skills (`cad-vm`, `cad-model`, `cad-fea`, `cad-review`, `cad-audit`) |
 | [playbook/](playbook/README.md) | Detailed SolidWorks/FEA engineering reference pages and [EVAL.md](playbook/EVAL.md) |
 | [eval/](eval/) | Four task sets (routine, depth, design sense, stress) and graded multi-model runs |
 
@@ -67,6 +67,20 @@ cad contract --json                           # complete machine-readable CLI, e
 - **Interface:** CLI + Agent Skills (`cad contract --json`, versioned JSON envelopes, stable exit codes, optional `/v1` HTTP bridge).
 - **Source of truth:** Files + Git LFS (`swkit.export()` writes mm in model frame with `swSTLDontTranslateToPositive`, so STL/STEP coordinates match 3D review pins 1:1; never pin a slicer-reoriented 3MF).
 - **Integration flow:** Product scripts build/export/verify parts via `cad-daddy` -> human inspects physical prints in the 3D viewer -> viewer writes SHA-256-keyed model-frame pins into the product repo -> agents fix the CAD script via `cad-daddy` and re-verify.
+
+## Self-Improving Telemetry & Daily Impartial Audit
+
+Every detached job appends structured telemetry to `~/.cad-daddy/logs/events.jsonl` and every VM lease transition writes to `~/.cad-daddy/vm-leases/lease-history.jsonl`. Both are readable directly on macOS with **zero VM wakeups**:
+
+```bash
+cad friction --since-hours 24 --json       # Failures, lost/orphaned jobs, stalls, p50 regressions, lease contention
+cad audit --dry-run --json                 # Incremental watermark-fenced audit (no watermark advance)
+cad audit --json --write-brief brief.md    # Advance watermark and emit sanitized PR brief when actionable
+```
+
+To run a daily impartial audit automatically without waking the CAD VM:
+- **Via agent scheduler (e.g. T3 `/schedule`):** Schedule daily at `07:30` following [skills/cad-audit/SKILL.md](skills/cad-audit/SKILL.md) — peeks with `cad audit --dry-run --json`, exits silently on quiet days, and opens a **draft PR** (never auto-merged) only when real regressions or recurring faults accumulate.
+- **Via macOS `launchd` / `cron`:** Run `cad audit --fail-on-findings --write-brief ~/.cad-daddy/logs/latest-audit.md` and trigger notifications or an agent run only on exit code `1`.
 
 ## Native Windows Workstation Usage
 
