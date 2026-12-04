@@ -434,6 +434,8 @@ def _cmd_review(args: argparse.Namespace) -> int:
             _emit({"ok": True, **res}, as_json=args.json, text=f"suggested {res['comment']['id']} on {res['file']} (v{res['version']})")
             return EXIT_OK
         return EXIT_USAGE
+    except reviews.ReviewConflictError as exc:
+        raise BackendError(str(exc), exit_code=EXIT_BUSY) from None
     except FileNotFoundError as exc:
         raise BackendError(str(exc), exit_code=EXIT_ERROR) from None
     except TimeoutError as exc:
@@ -720,11 +722,11 @@ def build_parser(cfg: dict[str, Any]) -> argparse.ArgumentParser:
     p_rp.add_argument("--note", default="", help="Brief description of the fix")
     p_rp.add_argument("--workspace", default=".")
 
-    p_rg = rsub.add_parser("suggest", parents=[common], help="Add a new agent-suggested pin in model-frame mm")
+    p_rg = rsub.add_parser("suggest", parents=[common], help="Add a new agent-suggested pin in part-local mm")
     p_rg.add_argument("model_path")
     p_rg.add_argument("--part", required=True, help="Part/node path inside the model")
-    p_rg.add_argument("--p", required=True, help="Anchor point x,y,z in model-frame mm")
-    p_rg.add_argument("--n", default="0,0,1", help="Surface normal nx,ny,nz")
+    p_rg.add_argument("--p", required=True, help="Anchor point x,y,z in part-local mm")
+    p_rg.add_argument("--n", default="0,0,1", help="Part-local surface normal nx,ny,nz")
     p_rg.add_argument("--severity", choices=reviews.SEVERITIES, default="major")
     p_rg.add_argument("--text", required=True)
     p_rg.add_argument("--fix", default="")

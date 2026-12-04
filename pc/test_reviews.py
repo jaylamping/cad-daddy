@@ -109,14 +109,47 @@ def test_review_list_claim_reply_propose_suggest_and_closed_guard(tmp_path: Path
         reviews.propose_fix(tmp_path, rel, "pin_closed", by="agent-1", note="nope")
 
 
-def test_review_rejects_traversal_and_lfs_pointer_on_propose(tmp_path: Path):
+def test_review_rejects_traversal_symlinks_tombstones_claim_steal_and_lfs(tmp_path: Path):
     with pytest.raises(ValueError, match="Invalid relative model path"):
         reviews.resolve_model_rel(tmp_path, "../escape.stl")
 
-    rel = "cad/exports/arm/lfs.stl"
-    p = tmp_path / rel
+    # Symlinked .tandemcad/reviews must be rejected before any write
+    ws_sym = tmp_path / "ws_sym"
+    outside = tmp_path / "outside"
+    (ws_sym / ".tandemcad").mkdir(parents=True)
+    outside.mkdir()
+    (ws_sym / "part.stl").write_bytes(b"solid p\nendsolid p\n")
+    (ws_sym / ".tandemcad" / "reviews").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        reviews.suggest_comment(ws_sym, "part.stl", part="p", p="0,0,0", text="x", agent="a")
+    assert not (outside / "part.stl.json").exists()
+
+    # Deleted tombstones cannot be listed or claimed; second agent cannot steal claim
+    ws = tmp_path / "ws"
+    rel = "cad/exports/arm/bracket.stl"
+    p = ws / rel
     p.parent.mkdir(parents=True)
-    p.write_text("version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 99\n", encoding="utf-8")
-    _write_tandemcad_review(tmp_path, rel, "a" * 64)
+    p.write_bytes(b"solid b\nendsolid b\n")
+    sha = hashlib.sha256(b"solid b\nendsolid b\n").hexdigest()
+    rpath = _write_tandemcad_review(ws, rel, sha)
+    doc = json.loads(rpath.read_text(encoding="utf-8"))
+    doc["deleted"] = ["pin_closed"]
+    rpath.write_text(json.dumps(doc), encoding="utf-8")
+
+    with pytest.raises(FileNotFoundError, match="deleted"):
+        reviews.claim_comment(ws, rel, "pin_closed", by="agent-1")
+
+    reviews.claim_comment(ws, rel, "pin1", by="agent-1")
+    # Same agent retry is idempotent
+    reviews.claim_comment(ws, rel, "pin1", by="agent-1")
+    # Different agent gets ReviewConflictError
+    with pytest.raises(reviews.ReviewConflictError, match="already claimed by 'agent-1'"):
+        reviews.claim_comment(ws, rel, "pin1", by="agent-2")
+
+    # LFS pointer refused on propose
+    lfs_rel = "cad/exports/arm/lfs.stl"
+    lp = ws / lfs_rel
+    lp.write_text("version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 99\n", encoding="utf-8")
+    _write_tandemcad_review(ws, lfs_rel, "a" * 64)
     with pytest.raises(ValueError, match="Git LFS pointer"):
-        reviews.propose_fix(tmp_path, rel, "pin1", by="agent-1")
+        reviews.propose_fix(ws, lfs_rel, "pin1", by="agent-1")

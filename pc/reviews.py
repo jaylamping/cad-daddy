@@ -4,11 +4,13 @@ Interoperates byte-for-byte with TandemCAD (desktop Tauri and browser/phone work
   <workspace>/.tandemcad/reviews/<model-rel-path>.json
 
 Rules enforced:
-  - Uses an OS-held lock (fcntl.flock / msvcrt.locking) in the temp dir + atomic temp-rename so concurrent
-    writers never corrupt or drop updates.
+  - Uses the shared cross-process O_EXCL sidecar lock (`<review_file>.lock`, 30s stale recovery, owner-token
+    verified unlink) also used by TandemCAD's Node workspace server and Tauri Rust backend.
+  - Rejects symlinks anywhere along `.tandemcad`, `.tandemcad/reviews`, or model paths.
+  - Filters `deleted[]` tombstones on read and refuses mutations on deleted or human-closed comments.
   - Agents may set status to `claimed`, `proposed`, or `suggested`, and append to `thread`.
   - Agents may NEVER set `fixed` or `wontfix` (only a human closes a comment in TandemCAD) and may never
-    re-open a human-closed comment.
+    steal another agent's active claim.
   - `propose` requires the model file to exist on disk (not a Git LFS pointer) and stamps its current SHA-256.
 """
 
@@ -19,8 +21,6 @@ import json
 import math
 import os
 import secrets
-import tempfile
-import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -33,9 +33,16 @@ CLOSED_STATUSES = frozenset({"fixed", "wontfix"})
 AGENT_STATUSES = frozenset({"claimed", "proposed", "suggested"})
 ALL_STATUSES = frozenset({"open", "claimed", "proposed", "suggested", "fixed", "wontfix"})
 MODEL_EXTS = frozenset({".stl", ".step", ".stp", ".glb", ".gltf", ".3mf"})
+LOCK_STALE_S = 30.0
+DEFAULT_AGENT_GUIDE = (
+    "# TandemCAD reviews\n\n"
+    "Reviews live at `.tandemcad/reviews/<model-path>.json` (schema 2).\n"
+    "Agents may set `claimed`, `proposed`, or `suggested`; only a person sets `fixed` or `wontfix`.\n"
+)
 
-_THREAD_LOCKS_GUARD = threading.Lock()
-_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+class ReviewConflictError(ValueError):
+    """Raised on lock contention or attempting to claim a pin already claimed by another agent."""
 
 
 def _iso_now() -> str:
@@ -46,72 +53,68 @@ def _new_id() -> str:
     return f"c{int(time.time() * 1000):x}{secrets.token_hex(3)}"
 
 
-def _thread_lock_for(key: str) -> threading.Lock:
-    with _THREAD_LOCKS_GUARD:
-        lock = _THREAD_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _THREAD_LOCKS[key] = lock
-        return lock
+def _assert_no_symlinks(root: Path, rel_segments: list[str]) -> None:
+    """Walk each component below root and reject any symlink (existing directories or leaf)."""
+    cur = root
+    for seg in rel_segments:
+        cur = cur / seg
+        if cur.is_symlink():
+            raise ValueError(f"Refusing symlink component in workspace path: {cur}")
+        if not cur.exists():
+            break
 
 
 @contextmanager
-def _review_lock(review_file: Path, timeout_s: float = 10.0) -> Iterator[None]:
-    """OS-held lock in temp dir so concurrent agents and TandemCAD never clobber a review file."""
-    key = str(review_file.resolve())
-    tlock = _thread_lock_for(key)
+def _review_lock(workspace: Path, review_file: Path, timeout_s: float = 10.0) -> Iterator[None]:
+    """Shared cross-process O_EXCL sidecar lock (`<review_file>.lock`) matching Node & Rust TandemCAD."""
+    ws = workspace.resolve()
+    rel_segs = list(review_file.relative_to(ws).parts)
+    _assert_no_symlinks(ws, rel_segs)
+    review_file.parent.mkdir(parents=True, exist_ok=True)
+    if ws not in review_file.parent.resolve().parents and review_file.parent.resolve() != ws:
+        raise ValueError(f"Review parent directory escapes workspace {ws}")
+
+    lock_path = review_file.with_name(f"{review_file.name}.lock")
+    token = f"{os.getpid()}:{secrets.token_hex(8)}"
     deadline = time.monotonic() + timeout_s
-    if not tlock.acquire(timeout=max(0.0, timeout_s)):
-        raise TimeoutError(f"Timed out waiting for review lock ({review_file})")
-    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
-    lock_path = Path(tempfile.gettempdir()) / f"tandemcad-review-{digest}.lock"
-    fh = None
-    try:
-        fh = open(lock_path, "a+b")
-        if os.name == "nt":
-            import msvcrt
-
-            while True:
+    while True:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, f"{token}\n{time.time():.3f}\n".encode("utf-8"))
+            finally:
+                os.close(fd)
+            break
+        except FileExistsError:
+            try:
+                age = time.time() - lock_path.stat().st_mtime
+            except FileNotFoundError:
+                continue
+            if age > LOCK_STALE_S:
                 try:
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
+                    cur = lock_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    stale_tok = cur[0] if cur else ""
+                    check = lock_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    if not stale_tok or (check and check[0] == stale_tok):
+                        lock_path.unlink()
                 except OSError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"Timed out waiting for review lock {lock_path}") from None
-                    time.sleep(0.02)
-        else:
-            import fcntl
-
-            while True:
-                try:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"Timed out waiting for review lock {lock_path}") from None
-                    time.sleep(0.02)
+                    pass
+            if time.monotonic() >= deadline:
+                raise ReviewConflictError(f"Timed out waiting for review lock {lock_path}") from None
+            time.sleep(0.025)
+    try:
         yield
     finally:
-        if fh is not None:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-            fh.close()
-        tlock.release()
+        try:
+            lines = lock_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if lines and lines[0] == token:
+                lock_path.unlink()
+        except OSError:
+            pass
 
 
 def resolve_model_rel(workspace: Path, model_path: str) -> str:
-    """Normalize model_path to a workspace-relative POSIX path, rejecting traversal or hidden segments."""
+    """Normalize model_path to a workspace-relative POSIX path, rejecting traversal, hidden segments, and symlinks."""
     ws = workspace.resolve()
     raw = (model_path or "").strip()
     if not raw or "\x00" in raw:
@@ -122,7 +125,9 @@ def resolve_model_rel(workspace: Path, model_path: str) -> str:
             rel_p = p.resolve().relative_to(ws)
         except ValueError:
             raise ValueError(f"Model path {raw!r} is outside workspace {ws}") from None
-        rel = rel_p.as_posix()
+        segs = list(rel_p.parts)
+        if not segs or any(s.startswith(".") for s in segs):
+            raise ValueError(f"Invalid model path {raw!r}")
     else:
         norm = raw.replace("\\", "/")
         while norm.startswith("./"):
@@ -130,9 +135,10 @@ def resolve_model_rel(workspace: Path, model_path: str) -> str:
         segs = [s for s in norm.split("/") if s]
         if not segs or norm.startswith("/") or any(s in (".", "..") or s.startswith(".") for s in segs):
             raise ValueError(f"Invalid relative model path {raw!r}")
-        rel = "/".join(segs)
+    rel = "/".join(segs)
     if Path(rel).suffix.lower() not in MODEL_EXTS:
         raise ValueError(f"Unsupported model extension for {rel!r}; expected one of {sorted(MODEL_EXTS)}")
+    _assert_no_symlinks(ws, segs)
     target = (ws / rel).resolve()
     if target != ws and ws not in target.parents:
         raise ValueError(f"Model path {raw!r} escapes workspace {ws}")
@@ -140,23 +146,38 @@ def resolve_model_rel(workspace: Path, model_path: str) -> str:
 
 
 def review_file_path(workspace: Path, rel: str) -> Path:
+    """Return `<workspace>/.tandemcad/reviews/<rel>.json`, rejecting any symlink component along the way."""
     ws = workspace.resolve()
-    reviews_root = (ws / ".tandemcad" / "reviews").resolve()
-    target = (reviews_root / f"{rel}.json").resolve()
-    if reviews_root not in target.parents:
-        raise ValueError(f"Review path escapes {reviews_root}")
-    return target
+    segs = [".tandemcad", "reviews", *rel.split("/")]
+    segs[-1] = f"{segs[-1]}.json"
+    _assert_no_symlinks(ws, segs)
+    unres = ws.joinpath(*segs)
+    resolved = unres.resolve()
+    if ws not in resolved.parents:
+        raise ValueError(f"Review path {unres} escapes workspace {ws}")
+    return unres
 
 
 def model_sha256(workspace: Path, rel: str) -> tuple[str | None, bool]:
-    """Return (sha256_or_none, is_lfs_pointer) for the model file on disk."""
-    p = workspace.resolve() / rel
+    """Return (sha256_or_none, is_lfs_pointer) for the model file on disk using chunked streaming reads."""
+    ws = workspace.resolve()
+    _assert_no_symlinks(ws, rel.split("/"))
+    p = ws / rel
     if not p.is_file():
         return None, False
-    raw = p.read_bytes()
-    if len(raw) < 512 and raw[:40].startswith(b"version https://git-lfs"):
-        return None, True
-    return hashlib.sha256(raw).hexdigest(), False
+    size = p.stat().st_size
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        first = fh.read(65536)
+        if size < 512 and first[:40].startswith(b"version https://git-lfs"):
+            return None, True
+        h.update(first)
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), False
 
 
 def _empty_doc(rel: str) -> dict[str, Any]:
@@ -176,16 +197,31 @@ def _read_doc(rpath: Path, rel: str) -> dict[str, Any] | None:
     data = json.loads(rpath.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"{rpath}: review JSON must be an object")
-    if data.get("schema") != 2:
-        data = {
+    schema = data.get("schema")
+    if schema == 1:
+        comments = [c for c in (data.get("comments") or []) if isinstance(c, dict) and c.get("id")]
+        seen_revs: dict[str, dict[str, Any]] = {}
+        for c in comments:
+            rev = str(c.get("rev") or "")
+            if rev and rev not in seen_revs:
+                seen_revs[rev] = {"sha": rev, "seen": str(c.get("created") or _iso_now())}
+        return {
             "schema": 2,
             "modelId": data.get("modelId") or f"m{secrets.token_hex(4)}",
             "file": data.get("file") or rel,
-            "revisions": data.get("revisions") or [],
+            "revisions": list(seen_revs.values()),
             "version": int(data.get("version") or 0),
-            "comments": data.get("comments") or [],
+            "comments": comments,
         }
-    return data
+    if schema != 2:
+        raise ValueError(f"{rpath}: unsupported TandemCAD review schema {schema!r}")
+    deleted = [x for x in (data.get("deleted") or []) if isinstance(x, str)]
+    gone = set(deleted)
+    out = dict(data)
+    out["comments"] = [c for c in (data.get("comments") or []) if isinstance(c, dict) and c.get("id") not in gone]
+    if deleted:
+        out["deleted"] = list(dict.fromkeys(deleted))
+    return out
 
 
 def _note_revision(doc: dict[str, Any], sha: str, size: int | None, now: str) -> None:
@@ -202,14 +238,27 @@ def _note_revision(doc: dict[str, Any], sha: str, size: int | None, now: str) ->
 
 
 def _write_doc_atomic(workspace: Path, rpath: Path, doc: dict[str, Any]) -> None:
-    tandem_dir = workspace.resolve() / ".tandemcad"
-    if not tandem_dir.exists():
-        tandem_dir.mkdir(parents=True, exist_ok=True)
-        (tandem_dir / ".gitignore").write_text("*\n", encoding="utf-8")
+    ws = workspace.resolve()
+    tandem_dir = ws / ".tandemcad"
+    if tandem_dir.is_symlink():
+        raise ValueError(f"Refusing symlinked .tandemcad directory: {tandem_dir}")
+    tandem_dir.mkdir(parents=True, exist_ok=True)
+    gi = tandem_dir / ".gitignore"
+    if not gi.exists():
+        gi.write_text("*\n", encoding="utf-8")
+    ag = tandem_dir / "AGENTS.md"
+    if not ag.exists():
+        ag.write_text(DEFAULT_AGENT_GUIDE, encoding="utf-8")
     rpath.parent.mkdir(parents=True, exist_ok=True)
+    if ws not in rpath.parent.resolve().parents:
+        raise ValueError(f"Review parent directory escapes workspace {ws}")
     tmp = rpath.with_name(f".{rpath.name}.{os.getpid()}.{time.time_ns()}.tmp")
     try:
-        tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        try:
+            os.write(fd, (json.dumps(doc, indent=2) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
         for delay in (0.05, 0.1, 0.2, 0.4):
             try:
                 os.replace(tmp, rpath)
@@ -226,9 +275,10 @@ def _write_doc_atomic(workspace: Path, rpath: Path, doc: dict[str, Any]) -> None
 
 
 def _annotate_comments(doc: dict[str, Any], current_sha: str | None) -> list[dict[str, Any]]:
+    gone = set(doc.get("deleted") or [])
     out = []
     for c in doc.get("comments", []):
-        if not isinstance(c, dict):
+        if not isinstance(c, dict) or c.get("id") in gone:
             continue
         item = dict(c)
         rev = str(c.get("rev") or "")
@@ -240,16 +290,21 @@ def _annotate_comments(doc: dict[str, Any], current_sha: str | None) -> list[dic
 def list_reviews(workspace: Path, *, status_filter: str = "open") -> dict[str, Any]:
     """List review comments across <workspace>/.tandemcad/reviews/ with current SHA staleness."""
     ws = workspace.resolve()
-    reviews_root = ws / ".tandemcad" / "reviews"
     if status_filter != "all" and status_filter not in ALL_STATUSES:
         raise ValueError(f"Unknown status filter {status_filter!r}; choose 'all' or one of {sorted(ALL_STATUSES)}")
+    tandem_dir = ws / ".tandemcad"
+    reviews_root = tandem_dir / "reviews"
+    if tandem_dir.is_symlink() or reviews_root.is_symlink():
+        raise ValueError("Refusing symlinked .tandemcad/reviews directory.")
     models_out: list[dict[str, Any]] = []
     if reviews_root.is_dir():
         for rf in sorted(reviews_root.rglob("*.json")):
-            if rf.name.startswith("."):
+            if rf.name.startswith(".") or rf.is_symlink():
                 continue
-            rel = rf.relative_to(reviews_root).as_posix()[:-5]
+            raw_rel = rf.relative_to(reviews_root).as_posix()[:-5]
             try:
+                rel = resolve_model_rel(ws, raw_rel)
+                _assert_no_symlinks(ws, [".tandemcad", "reviews", *rf.relative_to(reviews_root).parts])
                 doc = _read_doc(rf, rel)
             except (OSError, ValueError):
                 continue
@@ -301,6 +356,8 @@ def show_review(workspace: Path, model_path: str) -> dict[str, Any]:
 
 
 def _find_comment(doc: dict[str, Any], comment_id: str) -> dict[str, Any]:
+    if comment_id in set(doc.get("deleted") or []):
+        raise FileNotFoundError(f"Comment {comment_id!r} was deleted in {doc.get('file')}")
     for c in doc.get("comments", []):
         if isinstance(c, dict) and c.get("id") == comment_id:
             return c
@@ -308,21 +365,27 @@ def _find_comment(doc: dict[str, Any], comment_id: str) -> dict[str, Any]:
 
 
 def claim_comment(workspace: Path, model_path: str, comment_id: str, *, by: str) -> dict[str, Any]:
-    if not by.strip():
+    claimant = by.strip()
+    if not claimant:
         raise ValueError("--by is required")
     ws = workspace.resolve()
     rel = resolve_model_rel(ws, model_path)
     rpath = review_file_path(ws, rel)
-    with _review_lock(rpath):
+    with _review_lock(ws, rpath):
         doc = _read_doc(rpath, rel)
         if doc is None:
             raise FileNotFoundError(f"No TandemCAD review file found for {rel!r}")
         c = _find_comment(doc, comment_id)
         if c.get("status") in CLOSED_STATUSES:
             raise ValueError(f"Comment {comment_id!r} is already closed ({c['status']}); only a person may reopen it.")
+        if c.get("status") == "claimed":
+            existing_by = str((c.get("claim") or {}).get("by") or "")
+            if existing_by and existing_by != claimant:
+                raise ReviewConflictError(f"Comment {comment_id!r} is already claimed by {existing_by!r}.")
+            return {"file": rel, "version": doc.get("version", 0), "comment": c}
         now = _iso_now()
         c["status"] = "claimed"
-        c["claim"] = {"by": by.strip(), "at": now}
+        c["claim"] = {"by": claimant, "at": now}
         c["updated"] = now
         doc["version"] = int(doc.get("version") or 0) + 1
         _write_doc_atomic(ws, rpath, doc)
@@ -336,7 +399,7 @@ def reply_comment(workspace: Path, model_path: str, comment_id: str, *, by: str,
     rel = resolve_model_rel(ws, model_path)
     rpath = review_file_path(ws, rel)
     cur_sha, _ = model_sha256(ws, rel)
-    with _review_lock(rpath):
+    with _review_lock(ws, rpath):
         doc = _read_doc(rpath, rel)
         if doc is None:
             raise FileNotFoundError(f"No TandemCAD review file found for {rel!r}")
@@ -364,7 +427,7 @@ def propose_fix(workspace: Path, model_path: str, comment_id: str, *, by: str, n
         raise FileNotFoundError(f"Model file not found on disk: {ws / rel}")
     size = (ws / rel).stat().st_size
     rpath = review_file_path(ws, rel)
-    with _review_lock(rpath):
+    with _review_lock(ws, rpath):
         doc = _read_doc(rpath, rel)
         if doc is None:
             raise FileNotFoundError(f"No TandemCAD review file found for {rel!r}")
@@ -422,7 +485,7 @@ def suggest_comment(
         raise FileNotFoundError(f"Model file not found on disk: {ws / rel}")
     size = (ws / rel).stat().st_size
     rpath = review_file_path(ws, rel)
-    with _review_lock(rpath):
+    with _review_lock(ws, rpath):
         doc = _read_doc(rpath, rel) or _empty_doc(rel)
         now = _iso_now()
         source: dict[str, Any] = {"agent": agent.strip()}

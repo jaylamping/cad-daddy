@@ -51,4 +51,4 @@ cad review propose cad/exports/arm/bracket.stl <comment_id> --by <agent-id> --no
 ```
 
 - **Never set `fixed` or `wontfix`:** only the human reviewer closes pins in TandemCAD after inspecting the updated model or physical print.
-- **Model-frame rule:** `anchor.p` and `anchor.n` match `swkit.export()` STL/STEP exports 1:1 (mm, `swSTLDontTranslateToPositive`); never trust coordinates pinned on a slicer-reoriented 3MF plate file.
+- **Coordinate frame rule:** `anchor.p` and `anchor.n` are in **part-local mm**—exact 1:1 for single-part `swkit.export()` STL/STEP files (`swSTLDontTranslateToPositive`), and requiring the named instance transform from `part` when interpreting pins on a multi-part STEP assembly. Never trust coordinates pinned on a slicer-reoriented 3MF plate file.
