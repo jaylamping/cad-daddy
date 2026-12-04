@@ -1,7 +1,5 @@
 """Modelling helpers for scripted SolidWorks work: one job, one instance, every step checked.
 
-    import sys
-    sys.path.insert(0, r"J:\\code\\roark-wt\\<session>\\solidworks")
     from swkit import *
 
     with job() as j:                                   # own instance (RULES.md), closed on the way out
@@ -15,12 +13,12 @@
 How to use it, and why each helper is shaped the way it is: playbook/README.md. Everything here takes and returns
 millimetres and degrees in the model frame; SolidWorks itself works in metres and radians, and the helpers convert.
 
-The feature calls are the ones the left-arm build scripts proved on SolidWorks 2026 (cad/scripts/arm/swg.py and
-organic_master.py on branch left-arm-organic-r1). Windows only: needs pywin32, psutil and numpy.
+Proven on SolidWorks 2026 (joey-vm, Joey-PC, holly-pc). Windows only: needs pywin32, psutil and numpy.
 """
 import contextlib
 import math
 import os
+import struct
 import sys
 import time
 from pathlib import Path
@@ -30,15 +28,21 @@ import psutil
 import pythoncom
 from win32com.client import VARIANT
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_SW_DIR = Path(__file__).resolve().parent
+_PC_DIR = _SW_DIR.parent / 'pc'
+for _p in (str(_SW_DIR), str(_PC_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+from config import load_config as _load_config  # noqa: E402
 from sw_instance import STALL_S, launch, settle_welcome, stall_watch  # noqa: E402
 
+_CFG = _load_config()
 m = 1e-3
 NUL = VARIANT(pythoncom.VT_DISPATCH, None)       # "no object" for an optional COM argument; plain None is refused
 BASE = {'X': 'Right Plane', 'Y': 'Top Plane', 'Z': 'Front Plane'}       # the default plane normal to each model axis
 BLIND, THRU_ALL, UP_TO_NEXT, MID = 0, 1, 2, 6      # swEndConditions_e
 PART, ASSEMBLY = 1, 2                              # swDocumentTypes_e
-MIN_FREE_GB = 8.0                                  # holly-pc rule: leave this much free after a launch (cad-workstation.md)
+MIN_FREE_GB = float(_CFG['machine']['min_free_gb'])  # configurable via cad_daddy.toml / CAD_MIN_FREE_GB
 
 
 class Failed(RuntimeError):
@@ -229,15 +233,65 @@ def save_as(d, path):
         raise Failed(f'save as failed: {path} errors {e.value} warnings {w.value}')
 
 
+def _verify_export(path):
+    """Basic structural check on a newly written export before publishing it over an existing artifact."""
+    p = Path(path)
+    if not p.exists() or p.stat().st_size == 0:
+        raise Failed(f'export check failed: {p} is missing or empty')
+    ext = p.suffix.lower()
+    if ext == '.stl':
+        raw = p.read_bytes()
+        if len(raw) >= 84:
+            n = struct.unpack('<I', raw[80:84])[0]
+            if len(raw) == 84 + 50 * n:
+                if n == 0:
+                    raise Failed(f'export check failed: {p} binary STL has 0 triangles')
+                for idx in range(n):
+                    vals = struct.unpack_from('<12f', raw, 84 + 50 * idx)
+                    if not all(math.isfinite(v) for v in vals):
+                        raise Failed(f'export check failed: {p} binary STL triangle {idx} has non-finite float')
+                return
+        verts = 0
+        for ln in raw.decode('ascii', 'ignore').splitlines():
+            parts = ln.strip().split()
+            if parts and parts[0] == 'vertex':
+                if len(parts) != 4:
+                    raise Failed(f'export check failed: {p} has malformed ASCII STL vertex line: {ln!r}')
+                try:
+                    coords = [float(c) for c in parts[1:4]]
+                except ValueError:
+                    raise Failed(f'export check failed: {p} has non-numeric ASCII STL vertex: {ln!r}') from None
+                if not all(math.isfinite(c) for c in coords):
+                    raise Failed(f'export check failed: {p} has non-finite ASCII STL vertex: {ln!r}')
+                verts += 1
+        if verts == 0 or verts % 3 != 0:
+            raise Failed(f'export check failed: {p} is not a valid binary or ASCII STL')
+    elif ext in ('.step', '.stp'):
+        raw = p.read_bytes()
+        if b'ISO-10303-21' not in raw[:1024] or b'END-ISO-10303-21' not in raw[-1024:]:
+            raise Failed(f'export check failed: {p} is missing ISO-10303-21 header/footer')
+
+
 def export(sw, d, path):
-    """Export the part to .step or .stl by its extension, with the house options (put back afterwards), and check the file landed."""
+    """Export the part to .step or .stl by its extension, with the house options (put back afterwards), and publish atomically."""
+    p = Path(path)
+    sw.ActivateDoc3(call(d, 'GetTitle'), False, 0, L())
+    d.ClearSelection2(True)
     d.ForceRebuild3(False)
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    if os.path.exists(path):
-        os.remove(path)
-    with export_prefs(sw):
-        save_as(d, path)
-    log('exported', path, os.path.getsize(path), 'bytes')
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f'{p.stem}.__tmp_{os.getpid()}_{time.time_ns()}{p.suffix}')
+    try:
+        with export_prefs(sw):
+            save_as(d, tmp)
+        _verify_export(tmp)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    log('exported', p, p.stat().st_size, 'bytes')
 
 
 def close(sw, d):

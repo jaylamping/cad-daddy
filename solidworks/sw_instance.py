@@ -31,17 +31,25 @@ import win32con
 import win32gui
 import win32process
 
+_PC_DIR = Path(__file__).resolve().parents[1] / "pc"
+if str(_PC_DIR) not in sys.path:
+    sys.path.insert(0, str(_PC_DIR))
+try:
+    from config import heavy_lock_from_config as _heavy_lock_from_config  # noqa: E402
+
+    _DEFAULT_SOLVE_LOCK = str(_heavy_lock_from_config())
+except Exception:  # noqa: BLE001 - keep sw_instance importable even if copied standalone
+    _DEFAULT_SOLVE_LOCK = r"C:\Temp\cad-daddy\fea_solve.lock"
+
 EXE = r"C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\SLDWORKS.exe"
 SIM_DLL = r"C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\Simulation\cosworks.dll"
 SIM_DIR = os.path.normcase(os.path.dirname(SIM_DLL))
 LOCK = os.path.join(tempfile.gettempdir(), "sw_instance_launch.lock")
 SOLVERS = ("cwanalysisproc.exe", "star.exe")
 STALL_S = 180  # a call out this long with SolidWorks idle is written up (stall_watch)
-# One large solve at a time on the CAD machine (RULES.md, rule 6). FEA_SOLVE_LOCK sets the file; otherwise C:\joe
-# where it exists (holly-pc, whose other scripts use that path), and the user's temp folder elsewhere (joey-vm).
-SOLVE_LOCK = os.environ.get("FEA_SOLVE_LOCK") or (
-    r"C:\joe\.fea_solve.lock" if os.path.isdir(r"C:\joe")
-    else os.path.join(os.environ.get("TEMP", r"C:\Windows\Temp"), "fea_solve.lock"))
+# One large solve at a time on the CAD workstation (RULES.md, rule 6). Resolved from FEA_SOLVE_LOCK,
+# cad_daddy.toml, C:\joe\.fea_solve.lock where C:\joe exists, else %TEMP%\fea_solve.lock.
+SOLVE_LOCK = _DEFAULT_SOLVE_LOCK
 
 
 class _LaunchLock:
@@ -333,6 +341,10 @@ def _zombie_error(pids):
     )
 
 
+_READY_AT = {}       # pid -> time.time() when launch() saw StartupProcessCompleted
+_WELCOME_CLOSED = set()  # pids whose startup Welcome screen has already been closed
+
+
 def close_welcome(pid):
     """Close this PID's startup Welcome dialog. Hidden, it still holds a STEP import: LoadFile4 loads the file and
     never returns (measured 2026-11-15). A new document dismisses it too; this needs none. Returns how many it closed.
@@ -346,23 +358,32 @@ def close_welcome(pid):
         return True
 
     win32gui.EnumWindows(find, None)
+    if hit:
+        _WELCOME_CLOSED.add(pid)
     return len(hit)
 
 
 def settle_welcome(pid, young_s=60, wait_s=15):
     """Close this PID's Welcome screen before work that it would hold, and return only once it is gone.
 
-    On joey-vm (2026-11-15) the Welcome screen came up a second or more after launch() had returned, in the same second
-    a first STEP import began: the import sat behind it, and closing it while the import ran brought "An unsupported
-    operation was attempted" and then a crash. So for an instance started under young_s seconds ago this waits up to
-    wait_s seconds from its start for the screen to show, closes it, and waits for it to go. An older instance gets
-    one look. Returns how many it closed.
+    On joey-vm (2026-11-15 and 2026-12-04) the Welcome screen came up a second or more after launch() had returned, in
+    the same second a first STEP import began: the import sat behind it, and closing it while the import ran brought
+    "An unsupported operation was attempted" and then a crash. Measuring wait_s from process create_time failed on cold
+    boots where launch() itself took 19 s (> wait_s), leaving 0 s of wait right after launch returned. We now measure
+    wait_s from when launch() finished (_READY_AT[pid]), or up to wait_s while the process is under young_s old, and
+    skip waiting once this PID's Welcome screen has already been closed. Returns how many it closed.
     """
-    try:
-        age = time.time() - psutil.Process(pid).create_time()
-    except psutil.Error:
-        age = young_s
-    deadline = time.time() + (max(0.0, wait_s - age) if age < young_s else 0.0)
+    now = time.time()
+    if pid in _WELCOME_CLOSED:
+        deadline = now
+    elif pid in _READY_AT:
+        deadline = now + max(0.0, wait_s - (now - _READY_AT[pid]))
+    else:
+        try:
+            age = now - psutil.Process(pid).create_time()
+        except psutil.Error:
+            age = young_s
+        deadline = now + (min(wait_s, max(0.0, young_s - age)) if age < young_s else 0.0)
     closed = 0
     while True:
         n = close_welcome(pid)
@@ -371,9 +392,19 @@ def settle_welcome(pid, young_s=60, wait_s=15):
             gone = time.time() + 10
             while time.time() < gone and _has_welcome(pid):
                 time.sleep(0.25)
+            if _has_welcome(pid):
+                _WELCOME_CLOSED.discard(pid)
+                raise RuntimeError(
+                    f"SolidWorks PID {pid}: Welcome screen did not close within 10 s; refusing to proceed"
+                )
             time.sleep(1)
             return closed
         if time.time() >= deadline:
+            if _has_welcome(pid):
+                _WELCOME_CLOSED.discard(pid)
+                raise RuntimeError(
+                    f"SolidWorks PID {pid}: Welcome screen still open after {wait_s} s; refusing to proceed"
+                )
             return closed
         time.sleep(0.25)
 
@@ -1284,6 +1315,8 @@ def _finish_launch(proc, timeout, visible, busy_wait=0):
     if got != pid:
         raise RuntimeError(f"attached to PID {got}, expected {pid}")
     sw.Visible = visible
+    _READY_AT[pid] = time.time()
+    _WELCOME_CLOSED.discard(pid)
     if not visible:
         sw.UserControl = False
         close_welcome(pid)
@@ -1440,12 +1473,23 @@ def end_session(state_file, busy_wait=30):
         os.remove(state)
 
 
+def _active_solver_pids():
+    """PIDs of any running Simulation solver (cwanalysisproc.exe / star.exe) on this machine."""
+    hits = []
+    for p in psutil.process_iter(["pid", "name"]):
+        try:
+            if (p.info.get("name") or "").lower() in SOLVERS:
+                hits.append(f"{p.info['name']}:{p.info['pid']}")
+        except psutil.Error:
+            continue
+    return hits
+
+
 def _solve_lock_holder(path):
     """The lock file's text if its holder may still be running, else None. Lines: owner, pid, process start time, taken at.
 
-    A lock is only ever taken over on proof that its holder has gone, because a session may have written the file
-    by hand in another layout: big_solve's own layout with a dead or reused pid, or any text whose every number is
-    not a running pid. An empty file is a holder between creating and writing it, unless it is a minute old.
+    A lock is only ever taken over on proof that its holder has gone AND no Simulation solver is still running
+    (guards against a killed Python client leaving cwanalysisproc.exe/star.exe active behind a dead PID).
     """
     try:
         with open(path) as f:
@@ -1460,8 +1504,14 @@ def _solve_lock_holder(path):
         if not text.strip():
             return None if age > 60 else "(being written)"
         pids = [int(n) for n in re.findall(r"\d+", text) if len(n) < 10]
-        return text if not pids or any(_started(p) is not None for p in pids) else None
-    return text if _started(pid) == born else None
+        if not pids or any(_started(p) is not None for p in pids):
+            return text
+        solvers = _active_solver_pids()
+        return f"{text.strip()} (orphaned solver still active: {', '.join(solvers)})" if solvers else None
+    if _started(pid) == born:
+        return text
+    solvers = _active_solver_pids()
+    return f"{text.strip()} (orphaned solver still active: {', '.join(solvers)})" if solvers else None
 
 
 class big_solve:  # noqa: N801 - reads as a verb at the call site: `with big_solve("shoulder"):`
@@ -1476,40 +1526,57 @@ class big_solve:  # noqa: N801 - reads as a verb at the call site: `with big_sol
     milliseconds and the cost is two large solves at once, which is what happened without the lock.
     """
 
-    def __init__(self, owner, path=SOLVE_LOCK, timeout=6 * 3600, poll=15):
-        self.owner, self.path, self.timeout, self.poll = str(owner), path, timeout, poll
+    def __init__(self, owner, path=None, timeout=6 * 3600, poll=15):
+        self.owner = str(owner)
+        self.path = str(SOLVE_LOCK if path is None else path)
+        self.timeout, self.poll = timeout, poll
 
     def __enter__(self):
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        mutex_path = f"{self.path}.mutex"
         mine = f"{self.owner}\n{os.getpid()}\n{_started(os.getpid())!r}\n{time.strftime('%Y-%m-%dT%H:%M:%S%z')}\n"
         end = time.time() + self.timeout
         while True:
-            try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                holder = _solve_lock_holder(self.path)
-                if holder is None:
-                    try:
-                        os.remove(self.path)
-                        continue
-                    except FileNotFoundError:
-                        continue
-                    except OSError:
-                        holder = "a lock left behind that cannot be removed"
-                if time.time() > end:
-                    raise TimeoutError(f"large-solve lock {self.path} still held after {self.timeout} s by: {holder}") from None
-                time.sleep(self.poll)
-                continue
-            with os.fdopen(fd, "w") as f:
-                f.write(mine)
-            self.mine = mine
-            return self
+            holder = None
+            with _LaunchLock(timeout=min(30, max(5, self.timeout)), path=mutex_path, what="large-solve lock"):
+                try:
+                    fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                except FileExistsError:
+                    holder = _solve_lock_holder(self.path)
+                    if holder is None:
+                        try:
+                            os.remove(self.path)
+                        except FileNotFoundError:
+                            pass
+                        except OSError:
+                            holder = "a lock left behind that cannot be removed"
+                        else:
+                            try:
+                                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                            except FileExistsError:
+                                holder = _solve_lock_holder(self.path) or "(being written)"
+                            else:
+                                with os.fdopen(fd, "w") as f:
+                                    f.write(mine)
+                                self.mine = mine
+                                return self
+                else:
+                    with os.fdopen(fd, "w") as f:
+                        f.write(mine)
+                    self.mine = mine
+                    return self
+            if time.time() > end:
+                raise TimeoutError(f"large-solve lock {self.path} still held after {self.timeout} s by: {holder}") from None
+            time.sleep(self.poll)
 
     def __exit__(self, *exc):
+        mutex_path = f"{self.path}.mutex"
         try:
-            with open(self.path) as f:
-                ours = f.read() == self.mine
-            if ours:
-                os.remove(self.path)
+            with _LaunchLock(timeout=30, path=mutex_path, what="large-solve lock"):
+                with open(self.path) as f:
+                    ours = f.read() == self.mine
+                if ours:
+                    os.remove(self.path)
         except OSError:
             pass
 

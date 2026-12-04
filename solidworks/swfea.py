@@ -19,6 +19,7 @@ The calls are those of cad/scripts/fea/p3_fea.py and hub_seat.py on branch left-
 """
 import contextlib
 import ctypes
+import math
 import os
 import re
 import threading
@@ -34,20 +35,29 @@ import win32process
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
-from swkit import NUL, Failed, L, call, dispatch_array, free_gb, log, solid_bodies
-from sw_instance import SOLVE_LOCK, _LaunchLock
+import sys
 
-# Printed PETG as the arm studies use it: modulus and yield from the left-arm test coupons, and across layers half the
-# in-plane strength (cad/scripts/fea/p3_fea.py). Steel and brass for bolts and inserts in contact models.
-PETG = dict(name='PETG printed', EX=1.9e9, NUXY=0.38, DENS=1190.0, SIGYLD=45e6, SIGXT=50e6)
-STEEL = dict(name='Steel', EX=2.1e11, NUXY=0.28, DENS=7850.0, SIGYLD=640e6, SIGXT=800e6)
-BRASS = dict(name='Brass', EX=1.0e11, NUXY=0.33, DENS=8500.0, SIGYLD=240e6, SIGXT=340e6)
+_PC_DIR = Path(__file__).resolve().parents[1] / 'pc'
+if str(_PC_DIR) not in sys.path:
+    sys.path.insert(0, str(_PC_DIR))
+from config import load_config as _load_config  # noqa: E402
+from sw_instance import SOLVE_LOCK, _LaunchLock, big_solve  # noqa: E402
+from swkit import NUL, Failed, L, call, dispatch_array, free_gb, log, solid_bodies  # noqa: E402
+
+_CFG = _load_config()
+_MATS = _CFG['materials']
+# Material presets (SI: Pa, kg/m3) loaded from cad_daddy.toml. Printed PETG uses LAYER_FACTOR = 0.5 across layers.
+PETG = dict(_MATS['PETG'])
+STEEL = dict(_MATS['STEEL'])
+BRASS = dict(_MATS['BRASS'])
+AL6061 = dict(_MATS['AL6061'])
+PA_CF = dict(_MATS['PA_CF'])
 LAYER_FACTOR = 0.5            # allowable across print layers, as a share of yield
 NO_PENETRATION, BONDED = 0, 1         # CreateContactSet types
 BEARING_X, BEARING_SINE, BEARING_PARABOLIC = 0, 0, 1      # ICWBearingLoad Direction and DistributionType (measured)
 SOLVER_DIRECT = 1            # swsSolverType_e: 0 automatic, 1 direct sparse, 2 FFEPlus (iterative), 7 Intel direct sparse
 SOLVER_FFEPLUS = 2
-MAX_NODES = 450_000           # above this a direct-sparse solve does not fit holly-pc's memory (05-fea.md, memory)
+MAX_NODES = int(_CFG['machine']['max_nodes'])             # configurable via cad_daddy.toml / CAD_MAX_NODES (default 450_000)
 # Node limits by solver and machine (node_limit()). Direct sparse memory on the two-block contact benchmark, joey-vm
 # 2026-11-15: 7 GB at 148k nodes, 34 GB at 500k, over 74 GB at 910k (it ran out of 80 GB): GB = 34 * (nodes/500k)^1.35,
 # which also gives holly-pc's 13 GB at 244k. Let it use 3/4 of the machine's memory, never refusing what fits holly-pc.
@@ -67,9 +77,11 @@ def node_limit(solver):
     ram_gb = psutil.virtual_memory().total / 2 ** 30
     fits = 500_000 * (DIRECT_RAM_SHARE * ram_gb / DIRECT_GB_AT_500K) ** (1 / DIRECT_EXPONENT)
     return max(MAX_NODES, int(fits // 10_000 * 10_000))
-HEAVY_NODES = 200_000         # above this a solve needs over about 6 GB: one at a time machine-wide (heavy_solve_lock)
+
+
+HEAVY_NODES = int(_CFG['machine']['heavy_nodes'])         # configurable via cad_daddy.toml / CAD_HEAVY_NODES (default 200_000)
 MESH_LOCK = os.path.join(os.environ.get('TEMP', r'C:\Windows\Temp'), 'sw_simulation_mesh.lock')
-HEAVY_LOCK = Path(SOLVE_LOCK)          # the same file as sw_instance.big_solve: one heavy solve at a time machine-wide
+HEAVY_LOCK = Path(SOLVE_LOCK)                             # same file as sw_instance.big_solve: one heavy solve machine-wide
 
 
 def _arr(q, cols):
@@ -546,48 +558,19 @@ def _bearing_csys(d, fs, force, name):
 
 
 @contextlib.contextmanager
-def heavy_solve_lock(owner, wait_s=3600):
-    """Hold the machine-wide lock for one heavy solve (over HEAVY_NODES). One such solve at a time on holly-pc.
+def heavy_solve_lock(owner, wait_s=3600, path=None, poll=15):
+    """Hold the machine-wide lock for one heavy solve (over HEAVY_NODES).
 
-    The lock is a file created exclusively, holding `owner=<thread> pid=<pid> start=<time>` (write it in this form in
-    your own scripts too). A lock whose PID is dead, or that names no PID and is three hours old, is stale and is replaced; a live one is waited for (the other solve takes 7 to 11 minutes), up to wait_s, then Failed.
-    static() takes it by itself; meshing, builds and post-processing need none.
+    Delegates to sw_instance.big_solve so every caller shares the same owner-verified, mutex-guarded lock file.
+    Raises Failed on timeout for backward compatibility with existing FEA scripts.
     """
-    t0 = time.time()
-    while True:
-        try:
-            fd = os.open(HEAVY_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError:
-            try:
-                text = HEAVY_LOCK.read_text()
-                m = re.search(r'pid\W{0,3}(\d+)', text, re.I)
-                pid = int(m.group(1)) if m else None
-                old = time.time() - HEAVY_LOCK.stat().st_mtime > 3 * 3600
-            except Exception:      # noqa: BLE001  being written, or gone again: treat as held
-                text, pid, old = '?', None, False
-            if pid is None and old:            # no PID to test and three hours old: no solve takes that long
-                pid = -1
-            if pid is not None and (pid < 0 or not psutil.pid_exists(pid)):
-                log(f'heavy solve lock is stale ({text.strip()}): replacing it')
-                try:
-                    HEAVY_LOCK.unlink()
-                except OSError:
-                    pass
-                continue
-            if time.time() - t0 > wait_s:
-                raise Failed(f'heavy solve lock held for over {wait_s} s by {text.strip()}') from None
-            log(f'waiting for the heavy solve lock: {text.strip()}')
-            time.sleep(20)
+    lock_path = str(HEAVY_LOCK if path is None else path)
+    effective_poll = min(poll, max(0.01, float(wait_s))) if wait_s > 0 else 0.01
     try:
-        os.write(fd, f'owner={owner} pid={os.getpid()} start={time.strftime("%Y-%m-%dT%H:%M:%S")}\n'.encode())
-        os.close(fd)
-        yield
-    finally:
-        try:
-            HEAVY_LOCK.unlink()
-        except OSError:
-            pass
+        with big_solve(owner, path=lock_path, timeout=wait_s, poll=effective_poll):
+            yield
+    except TimeoutError as exc:
+        raise Failed(str(exc)) from None
 
 
 def static(j, d, name, material, fixtures, loads, el, ctrl=(), contacts=(), materials=None, solver=None, keep_study=False,
@@ -886,14 +869,18 @@ def converge(run, sizes, tol=0.05, layers=None, mask=None):
     return rows, False
 
 
-def judge(series, limits, need=2.0, tol=0.05):
+def judge(series, limits, need=2.0, tol=0.05, required=None):
     """The verdict of a study series, worked out the same way every time. Returns a dict.
 
     series: {entry: [value at the coarsest mesh, ..., value at the finest]} in MPa, peak magnitudes (zero or more),
     one entry for every measure and, on a model of several bodies or load cases, for every body and case
     ('lower half, +X, layer shear'). Only cases the part must carry: a bonded twin run to prove a contact is not one.
     Only real stresses: a peak that climbs without end at a fixture edge or a sharp corner is not one (converge()).
-    limits: {entry: allowable MPa} with the same keys. need: the factor required. tol: as in converge().
+    limits: {entry: allowable MPa} with the same keys.
+    need: required safety factor — either one positive float for every entry, or {entry: factor} with the same keys
+    as series (e.g. bulk vs print-layer factors).
+    tol: as in converge().
+    required: optional iterable of entry names that MUST be present in series (raises Failed if any are missing).
 
     For each entry: factor = limit / finest value; step = the last change as a share of the value before it, as
     converge() measures it. An entry is settled (converged) when it has at least three values and either that step is
@@ -926,6 +913,24 @@ def judge(series, limits, need=2.0, tol=0.05):
     """
     if not series or set(series) != set(limits):
         raise Failed(f'judge: series and limits must have the same keys, at least one: {sorted(set(series) ^ set(limits))}')
+    if required is not None:
+        missing = sorted(set(required) - set(series))
+        if missing:
+            raise Failed(f'judge: missing required entries: {missing}')
+    if isinstance(need, dict):
+        if set(need) != set(series):
+            raise Failed(f'judge: need dict must have the same keys as series: {sorted(set(series) ^ set(need))}')
+        need_map = {k: float(v) for k, v in need.items()}
+        bad_need = [k for k, v in need_map.items() if not (math.isfinite(v) and v > 0)]
+        if bad_need:
+            raise Failed(f'judge: need must be finite and over zero for {bad_need}')
+        need_out = need_map
+    else:
+        need_scalar = float(need)
+        if not (math.isfinite(need_scalar) and need_scalar > 0):
+            raise Failed(f'judge: need must be finite and over zero, got {need}')
+        need_map = {k: need_scalar for k in series}
+        need_out = need_scalar
     rows, lowest = [], None
 
     def share(a, b):                     # the change from a to b as a share of a, as converge() measures it
@@ -938,37 +943,37 @@ def judge(series, limits, need=2.0, tol=0.05):
         return None if s is None or s == float('inf') else round(100 * s, 1)
 
     for key, vals in series.items():
-        vals, limit = [float(v) for v in vals], float(limits[key])
-        if not vals or not all(v >= 0 for v in vals) or not limit > 0:     # written so that nan is refused too
-            raise Failed(f'judge: "{key}" needs at least one value, none negative, and a limit over zero: {vals}, {limit}')
+        vals, limit, row_need = [float(v) for v in vals], float(limits[key]), need_map[key]
+        if not vals or not all(math.isfinite(v) and v >= 0 for v in vals) or not (math.isfinite(limit) and limit > 0):
+            raise Failed(f'judge: "{key}" needs at least one finite value, none negative, and a finite limit over zero: {vals}, {limit}')
         last = vals[-1]
         step = share(vals[-2], last) if len(vals) > 1 else None
         before = share(vals[-3], vals[-2]) if len(vals) > 2 else None
-        floor = tol * limit / need
+        floor = tol * limit / row_need
         conv = len(vals) >= 3 and (step <= tol or abs(last - vals[-2]) <= floor)
         fell = all(b <= a for a, b in zip(vals, vals[1:]))
         growing = len(vals) >= 3 and not conv and not fell and step > before * (1 + 1e-9)
         projected = last if step is None or fell else last * (1 + step) ** 2
         factor = limit / last if last else float('inf')
         f_proj = limit / projected if projected else float('inf')
-        if factor < need:
+        if factor < row_need:
             state = 'fail'
         elif conv:
             state = 'pass'
-        elif len(vals) >= 3 and not growing and f_proj >= need:
+        elif len(vals) >= 3 and not growing and f_proj >= row_need:
             state = 'margin, not converged'
         else:
             state = 'not shown'
         if lowest is None or factor < lowest[0]:
             lowest = (factor, key)
-        rows.append(dict(entry=key, values=vals, limit=limit, factor=shown(factor), converged=conv,
+        rows.append(dict(entry=key, values=vals, limit=limit, need=row_need, factor=shown(factor), converged=conv,
                          last_step_pct=pct(step), step_before_pct=pct(before),
                          last_change_mpa=None if len(vals) < 2 else round(abs(last - vals[-2]), 3),
                          settled_under_mpa=round(floor, 3), step_growing=growing,
                          factor_after_two_more_steps=shown(f_proj), state=state))
     order = ['fail', 'not shown', 'margin, not converged', 'pass']
     verdict = min((r['state'] for r in rows), key=order.index)
-    out = dict(verdict=verdict, need=need, lowest_factor=shown(lowest[0]), lowest_entry=lowest[1], rows=rows)
+    out = dict(verdict=verdict, need=need_out, lowest_factor=shown(lowest[0]), lowest_entry=lowest[1], rows=rows)
     log(f'judge: {verdict}; lowest factor {out["lowest_factor"]} at "{lowest[1]}"')
     for r in rows:
         if r['state'] == 'pass':

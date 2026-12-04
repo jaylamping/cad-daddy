@@ -5,17 +5,36 @@ The rules themselves live in [RULES.md](../solidworks/RULES.md), [cad-workstatio
 
 ## Before the first script
 
-1. **Machine.** CAD runs on joey-vm, a Windows 11 ARM virtual machine on Joey's MacBook, reached by a Remote Control
-   session in the folder `C:\code`. Repos are `C:\code\cad-daddy` and `C:\code\roark`, and jobs live in `C:\code\jobs`
-   ([09-pipeline.md](09-pipeline.md)). holly-pc and Joey-PC are used only when Joey asks; there the paths are
-   `J:\code\...` (`subst J: C:\joe` if `J:` is missing).
-2. **Worktree.** Work in your own worktree, never in the main clone:
+1. **Machine (`joey-vm` primary) & Mandatory VM Lease.** CAD runs on `joey-vm`, a Windows 11 ARM Parallels VM on the
+   MacBook (managed from macOS with `cad vm` / `pc/vm.py`; see [cad_daddy.toml](../cad_daddy.toml) for RAM/CPU profiles;
+   pipeline jobs live in `C:\code\jobs`, [09-pipeline.md](09-pipeline.md)). `holly-pc` and `Joey-PC` are fallbacks when
+   asked (`J:\code\...`, `subst J: C:\joe` if `J:` is missing).
 
+   **Maintaining a tokenized VM lease is mandatory, not optional.** Every model/agent interacting with `joey-vm` must
+   acquire a lease carrying its originating `--thread-id` (T3 Code thread ID or harness session ID) in the shared lease
+   folder (`~/.cad-daddy/vm-leases/` on macOS = `Z:\.cad-daddy\vm-leases\` inside `joey-vm`). Acquiring returns an
+   `owner_token` and `generation`; pass `--lease <id> --token <token>` (or export `CAD_VM_LEASE` and
+   `CAD_VM_LEASE_TOKEN`). `cad vm exec`, `cad vm selftest`, and `cad job submit` require both and auto-refresh the
+   heartbeat. `cad vm stop` enters a draining barrier and refuses while any other active lease or SolidWorks process
+   exists (or if guest tools are unreachable), printing each holder's `thread_id` and `harness` so you can confirm
+   whether that thread is still working before shutting down or resizing the VM.
+
+   ```bash
+   cad vm status                           # check VM state, host/oMLX RAM budget, and active leases
+   cad vm start --profile model \
+     --lease <id> --thread-id <t3-thread-id> --harness t3-code --task "<what>"
+   export CAD_VM_LEASE=<id> CAD_VM_LEASE_TOKEN=<token-from-start>
+   cad job submit --script solidworks/selftest.py --request-id st-1 --wait -- model
+   cad vm lease release <id>               # or: cad vm stop --release-lease <id>
+   ```
+   Ensure keep-awake is running so macOS does not throttle the VM when unattended:
+   `zsh pc/keepawake_mac.sh status` on macOS and `python pc/keepawake.py status` inside `joey-vm`.
+2. **Workspace / Worktree.** Work in your own branch or worktree, never in a shared main clone:
    ```bash
    git -C C:/code/roark fetch origin
    GIT_LFS_SKIP_SMUDGE=1 git -C C:/code/roark worktree add C:/code/roark-wt/<session> -b <branch> origin/main
    ```
-
+   Inside `joey-vm`, macOS home is mounted at `\\Mac\Home` (`Z:\`).
 3. **Look before you launch.**
 
    ```bash
@@ -27,14 +46,15 @@ The rules themselves live in [RULES.md](../solidworks/RULES.md), [cad-workstatio
    | --- | --- | --- |
    | nothing, or instances that answer | clear | go on |
    | `busy` | another session is meshing, solving or reading a result back; it does not answer meanwhile | go on: `launch()` starts beside it. Without the keeper the new instance can sit at the splash screen until the oldest instance answers, which `launch()` waits out ([RULES.md](../solidworks/RULES.md#launching-beside-a-busy-instance)). Never treat the other instance as hung |
-   | `HALF-CLOSED` | a dead instance that stalls every launch on the machine | stop. Report the PID and the `taskkill /PID <pid> /T /F` line for Joey. Do not launch |
+   | `HALF-CLOSED` | a dead instance that stalls every launch on the machine | stop. Run `python solidworks/sw_kill.py --dead` or report the PID. Do not launch |
 
-4. **Memory.** `job()` refuses to start under 8 GB free. Do not lower it. A dip under the floor is other jobs working, not a
-   reason to drop the task: `job(wait_s=1800)` waits for memory as it waits for a busy instance. On joey-vm one builder
-   works at a time and its studies run one after another ([09-pipeline.md](09-pipeline.md)). On holly-pc (32 GB,
-   Joey's rule of 2026-11-11) each job stays near 6 GB, three or four ordinary jobs and one or two heavy ones machine-wide.
+4. **Memory.** `job()` refuses to start under `machine.min_free_gb` (default 8 GB, configurable in `cad_daddy.toml` or
+   `CAD_MIN_FREE_GB`). A dip under the floor is other jobs working, not a reason to drop the task: `job(wait_s=1800)`
+   waits for memory as it waits for a busy instance. On `joey-vm` one builder works at a time and its studies run one
+   after another ([09-pipeline.md](09-pipeline.md)); remember the VM shares unified memory with local host models
+   (`cad vm status` reports both). On `holly-pc` (32 GB) each job stays near 6 GB.
    A `STALE` claim of another session is not yours to clear: leave it, and mention it in your report.
-5. **Claim** your worktree, and add the PID once you have one:
+5. **Claim** your worktree when sharing a machine, and add the PID once you have one:
    `python pc/claims.py claim <session> --worktree C:/code/roark-wt/<session> --status "<what>"`.
 
 ## A job

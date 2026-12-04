@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cad-daddy"
+version = "0.2.0"
+description = "Self-checking SolidWorks scripting, static FEA, VM lifecycle, and evaluation harness for AI agents."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+windows = [
+  "pywin32>=306; sys_platform == 'win32'",
+  "psutil>=5.9",
+  "scipy>=1.11",
+]
+dev = [
+  "pytest>=8.0",
+  "psutil>=5.9",
+  "scipy>=1.11",
+]
+
+[project.scripts]
+cad = "pc.cli:main"
+cad-vm = "pc.vm:main"
+
+[tool.setuptools]
+py-modules = []
+
+[tool.setuptools.packages.find]
+include = ["solidworks*", "pc*"]
+
+[tool.setuptools.package-data]
+"*" = ["*.toml", "*.md"]
+
+[tool.pytest.ini_options]
+pythonpath = ["pc", "solidworks"]
+testpaths = ["pc", "solidworks"]

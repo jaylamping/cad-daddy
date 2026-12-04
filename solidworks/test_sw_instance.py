@@ -103,3 +103,66 @@ def test_a_launch_is_refused_when_the_temp_folder_is_unset_or_missing(tmp_path):
     assert "TEMP is not set" in sw_instance.temp_problem({"TMP": good})
     assert "TMP is not set" in sw_instance.temp_problem({"TEMP": good, "TMP": ""})
     assert "does not exist" in sw_instance.temp_problem({"TEMP": good, "TMP": str(tmp_path / "gone")})
+
+
+def test_settle_welcome_waits_after_ready_even_when_cold_launch_exceeded_wait_s(monkeypatch):
+    """Guards: bug - on a 19 s cold boot in joey-vm (2026-12-04), wait_s - (now - create_time) was <= 0 by the time
+    launch() returned, so settle_welcome() exited immediately and swWelcomeScreen popped up during LoadFile4."""
+    now = [1019.0]  # 19 s after create_time=1000.0
+    welcome_at = 1020.0  # Welcome screen arrives 1 s after launch() returned
+    closed_calls = [0]
+
+    monkeypatch.setattr(sw_instance.time, "time", lambda: now[0])
+    monkeypatch.setattr(sw_instance.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    monkeypatch.setattr(sw_instance, "_READY_AT", {4242: 1019.0})
+    monkeypatch.setattr(sw_instance, "_WELCOME_CLOSED", set())
+    monkeypatch.setattr(sw_instance, "_has_welcome", lambda pid: False)
+
+    def fake_close(pid):
+        if now[0] >= welcome_at:
+            closed_calls[0] += 1
+            sw_instance._WELCOME_CLOSED.add(pid)
+            return 1
+        return 0
+
+    monkeypatch.setattr(sw_instance, "close_welcome", fake_close)
+    assert sw_instance.settle_welcome(4242, young_s=60, wait_s=15) == 1
+    assert closed_calls[0] == 1
+    assert 4242 in sw_instance._WELCOME_CLOSED
+
+
+def test_settle_welcome_raises_when_welcome_screen_refuses_to_close(monkeypatch):
+    """Guards: bug - settle_welcome() returned cleanly even if swWelcomeScreen remained open after 10 s, letting
+    import_step() hang inside LoadFile4."""
+    now = [2000.0]
+    monkeypatch.setattr(sw_instance.time, "time", lambda: now[0])
+    monkeypatch.setattr(sw_instance.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    monkeypatch.setattr(sw_instance, "_READY_AT", {5150: 2000.0})
+    monkeypatch.setattr(sw_instance, "_WELCOME_CLOSED", set())
+    monkeypatch.setattr(sw_instance, "_has_welcome", lambda pid: True)
+
+    def fake_close(pid):
+        sw_instance._WELCOME_CLOSED.add(pid)
+        return 1
+
+    monkeypatch.setattr(sw_instance, "close_welcome", fake_close)
+    with pytest.raises(RuntimeError, match="Welcome screen did not close"):
+        sw_instance.settle_welcome(5150, young_s=60, wait_s=15)
+    assert 5150 not in sw_instance._WELCOME_CLOSED
+
+
+def test_big_solve_creates_missing_parent_directory(tmp_path):
+    lock = tmp_path / "nested" / "dir" / "solve.lock"
+    with sw_instance.big_solve("nested-job", path=str(lock), timeout=5, poll=0.1):
+        assert lock.is_file()
+    assert not lock.exists()
+
+
+def test_solve_lock_refuses_stale_takeover_while_solver_process_is_alive(tmp_path, monkeypatch):
+    lock = tmp_path / "solve.lock"
+    lock.write_text("dead-python\n999999999\n1.0\n")
+    monkeypatch.setattr(sw_instance, "_active_solver_pids", lambda: ["cwanalysisproc.exe:4242"])
+    holder = sw_instance._solve_lock_holder(str(lock))
+    assert holder is not None and "cwanalysisproc.exe:4242" in holder
+
+

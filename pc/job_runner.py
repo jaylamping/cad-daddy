@@ -1,0 +1,408 @@
+"""Detached guest/local job runner for cad-daddy.
+
+Launched detached inside a Windows CAD VM (logged-in session, never Session 0) or natively on Windows/POSIX:
+  python pc/job_runner.py --job-dir <path> --logs-dir <path>
+
+Responsibilities:
+  - Reads & immediately deletes ephemeral `.lease_token` (or CAD_VM_LEASE_TOKEN env var).
+  - Validates script path (defense in depth: never starts with '-', must end in .py).
+  - Checks cancel.req before launch so cancelled queued jobs never start SolidWorks.
+  - Exposes CAD_CANCEL_FILE for cooperative cancellation, runs child in its own process group,
+    and waits for confirmed exit before marking `cancelled` (with Windows SolidWorks cleanup on forced kill).
+  - Beats BOTH job manifest heartbeat and VM lease heartbeat while running.
+  - Captures new stall_*.txt snapshots (including claims dir) and emits final structured events to events.jsonl.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+_PC_DIR = Path(__file__).resolve().parent
+_SW_DIR = _PC_DIR.parent / "solidworks"
+if str(_PC_DIR) not in sys.path:
+    sys.path.insert(0, str(_PC_DIR))
+
+from config import (  # noqa: E402
+    claims_dir_from_config,
+    load_config,
+    logs_dir_from_config,
+    scratch_dir_from_config,
+    vm_leases_dir_from_config,
+)
+from jobs import append_event, read_job, update_job, validate_script_path  # noqa: E402
+import vm  # noqa: E402
+
+
+def _consume_lease_token(job_dir: Path) -> str:
+    tok_file = job_dir / ".lease_token"
+    if tok_file.is_file():
+        try:
+            tok = tok_file.read_text(encoding="utf-8").strip()
+        finally:
+            try:
+                tok_file.unlink()
+            except OSError:
+                pass
+        if tok:
+            return tok
+    return os.environ.get("CAD_VM_LEASE_TOKEN", "").strip()
+
+
+def _collect_stalls(search_dirs: list[Path], since_ts: float, dest_dir: Path) -> list[str]:
+    copied: list[str] = []
+    seen: set[Path] = set()
+    for folder in search_dirs:
+        if not folder or not folder.is_dir():
+            continue
+        for f in folder.glob("stall_*.txt"):
+            try:
+                rp = f.resolve()
+                if rp in seen or f.stat().st_mtime < since_ts - 2.0:
+                    continue
+                seen.add(rp)
+                stalls_out = dest_dir / "stalls"
+                stalls_out.mkdir(parents=True, exist_ok=True)
+                target = stalls_out / f.name
+                shutil.copy2(f, target)
+                copied.append(f.name)
+            except OSError:
+                continue
+    return copied
+
+
+def _last_error_line(stderr_path: Path) -> str:
+    if not stderr_path.is_file():
+        return ""
+    try:
+        lines = [ln.strip() for ln in stderr_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        return lines[-1][:400] if lines else ""
+    except OSError:
+        return ""
+
+
+def _safe_update(logs_dir: Path, job_id: str, **fields: object) -> None:
+    try:
+        update_job(logs_dir, job_id, **fields)
+    except Exception:
+        pass
+
+
+def _cleanup_orphaned_cad_after_force_kill(logs_dir: Path, job_id: str) -> None:
+    """On Windows, clean up any dead/half-closed SolidWorks instance left behind after a forced kill."""
+    if os.name != "nt":
+        return
+    sw_kill = _SW_DIR / "sw_kill.py"
+    if not sw_kill.is_file():
+        return
+    try:
+        res = subprocess.run([sys.executable, str(sw_kill), "--dead"], text=True, capture_output=True, timeout=30)
+        append_event(
+            logs_dir,
+            "cad_cancel_cleanup",
+            {"job_id": job_id, "rc": res.returncode, "output": (res.stdout or res.stderr or "").strip()[:300]},
+        )
+    except Exception as exc:
+        append_event(logs_dir, "cad_cancel_cleanup_error", {"job_id": job_id, "error": str(exc)})
+
+
+def _terminate_child_gracefully(proc: subprocess.Popen[bytes], grace_s: float) -> tuple[bool, bool]:
+    """Send process-group break/TERM, wait grace_s, escalate to kill if needed.
+
+    Returns (exited, forced_kill).
+    """
+    forced = False
+    try:
+        if os.name == "nt":
+            try:
+                proc.send_signal(signal.CTRL_BREAK_EVENT)
+            except Exception:
+                proc.terminate()
+                forced = True
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                return True, False
+            except PermissionError:
+                proc.terminate()
+    except OSError:
+        pass
+
+    deadline = time.monotonic() + max(0.2, grace_s)
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return True, forced
+        time.sleep(0.05)
+
+    # Still alive after grace window: escalate to hard kill and confirm exit.
+    forced = True
+    try:
+        if os.name == "nt":
+            proc.kill()
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                return True, forced
+            except PermissionError:
+                proc.kill()
+        proc.wait(timeout=5.0)
+    except Exception:
+        pass
+    return proc.poll() is not None, forced
+
+
+def run_job(job_dir: Path, logs_dir: Path) -> int:
+    cfg = load_config()
+    job_id = job_dir.name
+    mf = read_job(logs_dir, job_id, reconcile_lost=False)
+    if mf is None:
+        raise SystemExit(f"Manifest not found for job {job_id!r} in {logs_dir}")
+
+    lease_token = _consume_lease_token(job_dir)
+    lease_id = str(mf.get("lease_id") or "")
+    leases_dir = Path(mf["leases_dir"]) if mf.get("leases_dir") else vm_leases_dir_from_config(cfg)
+    scratch = scratch_dir_from_config(cfg) / job_id
+    scratch.mkdir(parents=True, exist_ok=True)
+
+    heartbeat_s = float(os.environ.get("CAD_JOB_HEARTBEAT_S", "60.0"))
+    cancel_grace_s = float(os.environ.get("CAD_CANCEL_GRACE_S", "2.0"))
+    poll_s = min(0.25, max(0.02, heartbeat_s / 4.0))
+    cancel_path = job_dir / "cancel.req"
+
+    started_at = time.time()
+    # Check cancellation BEFORE launching the child script/SolidWorks.
+    if cancel_path.exists():
+        _safe_update(
+            logs_dir,
+            job_id,
+            status="cancelled",
+            runner_pid=os.getpid(),
+            started_at=round(started_at, 3),
+            heartbeat_at=round(started_at, 3),
+            finished_at=round(started_at, 3),
+            duration_s=0.0,
+            exit_code=-15,
+            error="cancelled before launch",
+        )
+        append_event(logs_dir, "job_cancelled", {"job_id": job_id, "stage": "pre_launch"}, now=started_at)
+        return 1
+
+    try:
+        from config import allowed_script_roots_from_config  # noqa: E402
+        script = validate_script_path(
+            str(mf["script"]),
+            cwd=str(mf.get("cwd") or ""),
+            allowed_roots=allowed_script_roots_from_config(cfg),
+        )
+    except ValueError as exc:
+        _safe_update(
+            logs_dir,
+            job_id,
+            status="failed",
+            runner_pid=os.getpid(),
+            started_at=round(started_at, 3),
+            heartbeat_at=round(started_at, 3),
+            finished_at=round(started_at, 3),
+            duration_s=0.0,
+            exit_code=2,
+            error=str(exc),
+        )
+        append_event(logs_dir, "job_failed", {"job_id": job_id, "error": str(exc)}, now=started_at)
+        return 2
+
+    _safe_update(
+        logs_dir,
+        job_id,
+        status="running",
+        runner_pid=os.getpid(),
+        scratch_dir=str(scratch),
+        started_at=round(started_at, 3),
+        heartbeat_at=round(started_at, 3),
+    )
+    append_event(
+        logs_dir,
+        "job_started",
+        {
+            "job_id": job_id,
+            "runner_pid": os.getpid(),
+            "script": script,
+            "lease_id": lease_id,
+            "thread_id": mf.get("thread_id", ""),
+        },
+        now=started_at,
+    )
+
+    args = [str(a) for a in (mf.get("args") or [])]
+    cwd = str(mf.get("cwd") or "") or None
+    cmd = [sys.executable, "-u", script, *args]
+
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["CAD_JOB_ID"] = job_id
+    env["CAD_JOB_DIR"] = str(job_dir)
+    env["CAD_LOGS_DIR"] = str(logs_dir)
+    env["CAD_SCRATCH_DIR"] = str(scratch)
+    env["CAD_CANCEL_FILE"] = str(cancel_path)
+    env.pop("CAD_VM_LEASE_TOKEN", None)
+
+    stdout_path = job_dir / "stdout.log"
+    stderr_path = job_dir / "stderr.log"
+
+    cancelled = False
+    cancel_exited = True
+    forced_kill = False
+    exit_code = 1
+    error_msg = ""
+    last_beat = started_at
+
+    popen_kwargs: dict[str, object] = {"cwd": cwd, "env": env}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    with open(stdout_path, "w", encoding="utf-8", errors="replace") as out_f, open(
+        stderr_path, "w", encoding="utf-8", errors="replace"
+    ) as err_f:
+        try:
+            proc = subprocess.Popen(cmd, stdout=out_f, stderr=err_f, **popen_kwargs)
+        except Exception as exc:
+            error_msg = f"runner failed to start script: {exc}"
+            err_f.write(error_msg + "\n")
+            proc = None
+
+        if proc is not None:
+            _safe_update(logs_dir, job_id, child_pid=proc.pid)
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    exit_code = int(rc)
+                    break
+
+                if cancel_path.exists() and not cancelled:
+                    cancelled = True
+                    cancel_exited, forced_kill = _terminate_child_gracefully(proc, grace_s=cancel_grace_s)
+                    exit_code = int(proc.returncode if proc.returncode is not None else -15)
+                    if forced_kill:
+                        _cleanup_orphaned_cad_after_force_kill(logs_dir, job_id)
+                    break
+
+                now = time.time()
+                if now - last_beat >= heartbeat_s:
+                    last_beat = now
+                    _safe_update(logs_dir, job_id, heartbeat_at=round(now, 3))
+                    if lease_id and lease_token:
+                        try:
+                            vm.beat_lease(
+                                leases_dir,
+                                lease_id,
+                                owner_token=lease_token,
+                                task=f"job:{job_id}",
+                                allow_during_drain=True,
+                            )
+                        except BaseException as exc:
+                            append_event(
+                                logs_dir,
+                                "lease_beat_warning",
+                                {"job_id": job_id, "lease_id": lease_id, "error": str(exc)},
+                                now=now,
+                            )
+                time.sleep(poll_s)
+
+    finished_at = time.time()
+    duration_s = round(max(0.0, finished_at - started_at), 2)
+    if cancelled:
+        status = "cancelled" if cancel_exited else "failed"
+        if not cancel_exited:
+            error_msg = "cancellation requested but child process did not exit cleanly"
+    else:
+        status = "succeeded" if (proc is not None and exit_code == 0) else "failed"
+    if status == "failed" and not error_msg:
+        error_msg = _last_error_line(stderr_path)
+
+    search_dirs = [scratch, Path(script).parent, claims_dir_from_config(cfg)]
+    if cwd:
+        search_dirs.append(Path(cwd))
+    stall_files = _collect_stalls(search_dirs, started_at, job_dir)
+
+    _safe_update(
+        logs_dir,
+        job_id,
+        status=status,
+        exit_code=exit_code,
+        heartbeat_at=round(finished_at, 3),
+        finished_at=round(finished_at, 3),
+        duration_s=duration_s,
+        error=error_msg,
+        stall_files=stall_files,
+    )
+    event_name = "job_cancelled" if status == "cancelled" else ("job_finished" if status == "succeeded" else "job_failed")
+    append_event(
+        logs_dir,
+        event_name,
+        {
+            "job_id": job_id,
+            "status": status,
+            "exit_code": exit_code,
+            "duration_s": duration_s,
+            "script": script,
+            "lease_id": lease_id,
+            "thread_id": mf.get("thread_id", ""),
+            "harness": mf.get("harness", ""),
+            "model": mf.get("model", ""),
+            "stall_files": stall_files,
+            "error": error_msg,
+        },
+        now=finished_at,
+    )
+    return 0 if status == "succeeded" else (exit_code or 1)
+
+
+def spawn_detached(job_dir: Path, logs_dir: Path) -> int:
+    """Spawn a fresh job_runner.py detached from the caller's stdio/console/process group and return its PID."""
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--job-dir", str(job_dir), "--logs-dir", str(logs_dir)]
+    boot_err = job_dir / "runner_boot.err"
+    kwargs: dict[str, object] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        with open(boot_err, "w", encoding="utf-8") as err_f:
+            try:
+                proc = subprocess.Popen(cmd, stderr=err_f, creationflags=flags | breakaway, **kwargs)
+            except OSError:
+                proc = subprocess.Popen(cmd, stderr=err_f, creationflags=flags, **kwargs)
+    else:
+        with open(boot_err, "w", encoding="utf-8") as err_f:
+            proc = subprocess.Popen(cmd, stderr=err_f, start_new_session=True, **kwargs)
+    return int(proc.pid)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Detached cad-daddy job runner")
+    parser.add_argument("--job-dir", required=True, help="Path to job manifest directory")
+    parser.add_argument("--logs-dir", default="", help="Override canonical logs directory")
+    parser.add_argument("--detach", action="store_true", help="Spawn runner fully detached, print PID, and exit immediately")
+    args = parser.parse_args(argv)
+    jdir = Path(args.job_dir)
+    ldir = Path(args.logs_dir) if args.logs_dir else (jdir.parent.parent if jdir.parent.name == "jobs" else logs_dir_from_config())
+    if args.detach:
+        pid = spawn_detached(jdir, ldir)
+        print(pid, flush=True)
+        return 0
+    return run_job(jdir, ldir)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
