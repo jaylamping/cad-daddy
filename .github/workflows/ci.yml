@@ -1,0 +1,84 @@
+name: ci
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    name: pytest (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Run unit tests
+        run: uv run --no-project --with pytest --with numpy --with scipy --with psutil pytest -q
+
+  risk-gate:
+    name: risk classification
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Classify PR risk (using trusted base classifier when present)
+        id: risk
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          CLASSIFIER="$(mktemp)"
+          if git cat-file -e "${BASE_SHA}:scripts/classify_pr_risk.py" 2>/dev/null; then
+            git show "${BASE_SHA}:scripts/classify_pr_risk.py" > "$CLASSIFIER"
+          else
+            cp scripts/classify_pr_risk.py "$CLASSIFIER"
+          fi
+          python3 "$CLASSIFIER" --repo . --range "${BASE_SHA}..${HEAD_SHA}" --max-tier medium --json > risk.json
+          python3 "$CLASSIFIER" --repo . --range "${BASE_SHA}..${HEAD_SHA}" --max-tier medium --markdown >> "$GITHUB_STEP_SUMMARY"
+          cat risk.json
+          TIER="$(python3 -c 'import json; print(json.load(open("risk.json"))["tier"])')"
+          ELIGIBLE="$(python3 -c 'import json; print(str(json.load(open("risk.json"))["auto_merge_eligible"]).lower())')"
+          echo "tier=${TIER}" >> "$GITHUB_OUTPUT"
+          echo "eligible=${ELIGIBLE}" >> "$GITHUB_OUTPUT"
+      - name: Sync risk labels on PR
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          TIER: ${{ steps.risk.outputs.tier }}
+          ELIGIBLE: ${{ steps.risk.outputs.eligible }}
+        run: |
+          ensure_label() {
+            gh label create "$1" --color "$2" --description "$3" --force >/dev/null 2>&1 || true
+          }
+          ensure_label "risk:low" "0e8a16" "Deterministic risk tier: low (auto-merge eligible)"
+          ensure_label "risk:medium" "fbca04" "Deterministic risk tier: medium (auto-merge eligible after CI + cross-model review)"
+          ensure_label "risk:high" "b60205" "Deterministic risk tier: high (human review required)"
+          ensure_label "needs-human" "d93f0b" "Requires human review before merge"
+
+          for old in risk:low risk:medium risk:high needs-human; do
+            gh pr edit "$PR_NUMBER" --remove-label "$old" >/dev/null 2>&1 || true
+          done
+          gh pr edit "$PR_NUMBER" --add-label "risk:${TIER}"
+          if [ "$ELIGIBLE" != "true" ]; then
+            gh pr edit "$PR_NUMBER" --add-label "needs-human"
+          fi
