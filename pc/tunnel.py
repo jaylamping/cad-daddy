@@ -108,6 +108,23 @@ def tunnel_status() -> dict[str, Any]:
         }
 
 
+def _recorded_routes(state: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if not state:
+        return []
+    if isinstance(state.get("routes"), list):
+        return [r for r in state["routes"] if isinstance(r, dict)]
+    if state.get("mount_path"):
+        return [
+            {
+                "provider": state.get("provider", "tailscale"),
+                "https_port": int(state.get("https_port") or 443),
+                "mount_path": str(state.get("mount_path") or "/"),
+                "target": str(state.get("target") or ""),
+            }
+        ]
+    return []
+
+
 def tunnel_up(port: int = 8443, *, mount_path: str = "/cad") -> dict[str, Any]:
     exe = find_tailscale_bin()
     if not exe:
@@ -124,7 +141,9 @@ def tunnel_up(port: int = 8443, *, mount_path: str = "/cad") -> dict[str, Any]:
     res = subprocess.run(cmd, text=True, capture_output=True, timeout=15)
     if res.returncode != 0:
         raise RuntimeError((res.stderr or res.stdout or f"tailscale serve failed (rc={res.returncode})").strip())
-    _save_state({"provider": "tailscale", "https_port": 443, "mount_path": mount, "target": target})
+    routes = [r for r in _recorded_routes(_load_state()) if not (r.get("mount_path") == mount and int(r.get("https_port") or 443) == 443)]
+    routes.append({"provider": "tailscale", "https_port": 443, "mount_path": mount, "target": target})
+    _save_state({"provider": "tailscale", "https_port": 443, "mount_path": mount, "target": target, "routes": routes})
     st = tunnel_status()
     st["output"] = (res.stdout or "").strip()
     return st
@@ -134,21 +153,32 @@ def tunnel_down() -> dict[str, Any]:
     exe = find_tailscale_bin()
     if not exe:
         raise RuntimeError("Tailscale CLI not found.")
-    recorded = _load_state()
-    if not recorded:
+    routes = _recorded_routes(_load_state())
+    if not routes:
         st = tunnel_status()
         st["output"] = "no cad-daddy managed Tailscale Serve route recorded (leaving other routes untouched)"
         return st
-    mount = str(recorded.get("mount_path") or "/")
-    https_port = int(recorded.get("https_port") or 443)
-    cmd = [exe, "serve", f"--https={https_port}"]
-    if mount != "/":
-        cmd += ["--set-path", mount]
-    cmd.append("off")
-    res = subprocess.run(cmd, text=True, capture_output=True, timeout=15)
-    if res.returncode != 0:
-        raise RuntimeError((res.stderr or res.stdout or f"tailscale serve off failed (rc={res.returncode})").strip())
+    removed: list[str] = []
+    remaining: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for route in routes:
+        mount = str(route.get("mount_path") or "/")
+        https_port = int(route.get("https_port") or 443)
+        cmd = [exe, "serve", f"--https={https_port}"]
+        if mount != "/":
+            cmd += ["--set-path", mount]
+        cmd.append("off")
+        res = subprocess.run(cmd, text=True, capture_output=True, timeout=15)
+        if res.returncode != 0:
+            remaining.append(route)
+            errors.append((res.stderr or res.stdout or f"tailscale serve off failed for {mount} (rc={res.returncode})").strip())
+        else:
+            removed.append(mount)
+    if remaining:
+        last = remaining[-1]
+        _save_state({**last, "routes": remaining})
+        raise RuntimeError("; ".join(errors))
     _state_file().unlink(missing_ok=True)
     st = tunnel_status()
-    st["output"] = (res.stdout or "").strip() or f"removed cad-daddy route {mount}"
+    st["output"] = f"removed cad-daddy route(s): {', '.join(removed)}"
     return st

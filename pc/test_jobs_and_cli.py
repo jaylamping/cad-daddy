@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -239,3 +240,32 @@ def test_cli_contract_tunnel_and_global_json_flag_parsing(tmp_path: Path, monkey
     assert rc2 == 0
     vm_out = json.loads(capsys.readouterr().out)
     assert vm_out["ok"] is True
+
+
+def test_validate_script_cwd_win_allowlist_and_nonterminal_reconcile(tmp_path: Path):
+    allowed = tmp_path / "allowed"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+    (outside / "evil.py").write_text("print(1)\n", encoding="utf-8")
+    (allowed / "good.py").write_text("print(2)\n", encoding="utf-8")
+
+    # Relative script resolved against caller `cwd`, not server working dir
+    with pytest.raises(ValueError, match="outside allowed script roots"):
+        jobs.validate_script_path("evil.py", cwd=str(outside), allowed_roots=[allowed])
+    resolved = jobs.validate_script_path("good.py", cwd=str(allowed), allowed_roots=[allowed])
+    assert Path(resolved) == (allowed / "good.py").resolve()
+
+    # Non-share Windows script path rejected on macOS/POSIX when allowlist is active
+    if os.name != "nt":
+        with pytest.raises(ValueError, match="share drive"):
+            jobs.validate_script_path(r"C:\Windows\Temp\evil.py", allowed_roots=[allowed])
+
+    # update_job_if_nonterminal must never overwrite a committed `succeeded` job with `lost`
+    logs_dir = tmp_path / "logs"
+    mf, _ = jobs.create_job(logs_dir, script=str(allowed / "good.py"), backend="local")
+    jobs.update_job(logs_dir, mf["job_id"], status="succeeded", exit_code=0)
+    after, changed = jobs.update_job_if_nonterminal(logs_dir, mf["job_id"], status="lost", error="stale")
+    assert changed is False
+    assert after["status"] == "succeeded"
+    assert after["exit_code"] == 0

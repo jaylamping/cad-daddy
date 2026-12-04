@@ -44,9 +44,10 @@ def _iso_utc(ts: float) -> str:
 
 
 def _escape_inline(text: str, max_len: int = 160) -> str:
-    """Sanitize and escape untrusted text for safe inline markdown display."""
+    """Sanitize untrusted text for safe display inside a Markdown inline code span (strips backticks)."""
     clean = friction.sanitize_text(text, max_len=max_len)
-    return _MD_INLINE_ESCAPE_RE.sub(r"\\\1", clean)
+    # Backslashes do NOT escape backticks inside GFM code spans, so replace backticks outright.
+    return clean.replace("`", "'")
 
 
 def _fence_text_block(lines: list[str]) -> list[str]:

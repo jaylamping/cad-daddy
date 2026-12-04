@@ -8,8 +8,8 @@ primary = "local"
 min_free_gb = 8.0
 heavy_nodes = 200000
 max_nodes = 450000
-# Lock and claims paths (env vars FEA_SOLVE_LOCK / CAD_CLAIMS_DIR win)
-heavy_solve_lock = 'C:\Temp\cad-daddy\fea_solve.lock'
+# Lock and claims paths (env vars FEA_SOLVE_LOCK / CAD_CLAIMS_DIR win; empty auto-resolves to C:\joe\.fea_solve.lock or %TEMP%\fea_solve.lock)
+heavy_solve_lock = ""
 claims_dir_windows = 'C:\Temp\cad-daddy\claims'
 claims_dir_posix = "~/.cad-daddy-claims"
 

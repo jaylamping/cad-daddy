@@ -503,12 +503,16 @@ def analyze_friction(
     all_terminal_event_ids: set[str] = set()
     all_started_or_terminal_ids: set[str] = set()
 
+    prev_terminal_ids: set[str] = set()
     if inc_mode and isinstance(incremental_state.get("terminal_jobs"), dict):
-        all_terminal_event_ids.update(str(k) for k in incremental_state["terminal_jobs"].keys())
-        all_started_or_terminal_ids.update(all_terminal_event_ids)
+        prev_terminal_ids.update(str(k) for k in incremental_state["terminal_jobs"].keys())
+        all_terminal_event_ids.update(prev_terminal_ids)
+        all_started_or_terminal_ids.update(prev_terminal_ids)
 
-    if inc_mode and ev_resumed:
-        # Every record read past the verified cursor is new regardless of guest/host clock skew.
+    ev_rotated = bool(inc_mode and not ev_resumed and isinstance(saved_ev_cursor, dict) and saved_ev_cursor.get("established"))
+    if inc_mode and (ev_resumed or ev_rotated):
+        # Every record read past the verified cursor (or in a rotated replacement file) is new
+        # regardless of guest/host clock skew.
         window_events = raw_events
         window_ev_malformed = [ln for ln, _ in raw_ev_malformed]
         for _, rec in raw_events:
@@ -740,11 +744,14 @@ def analyze_friction(
             term = _terminal_status(rec)
             if term is None:
                 continue
+            already_reported = bool(jid and jid in prev_terminal_ids)
             if jid:
                 window_terminal_event_ids.add(jid)
                 all_terminal_event_ids.add(jid)
                 next_terminal_jobs[jid] = round(now, 3)
                 pending_submissions.pop(jid, None)
+            if already_reported:
+                continue
             if term == "succeeded":
                 succeeded_ids.add(jid or f"line-{ln}")
                 dur = _num(rec.get("duration_s"))

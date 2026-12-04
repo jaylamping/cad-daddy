@@ -66,7 +66,11 @@ def _assert_no_symlinks(root: Path, rel_segments: list[str]) -> None:
 
 @contextmanager
 def _review_lock(workspace: Path, review_file: Path, timeout_s: float = 10.0) -> Iterator[None]:
-    """Shared cross-process O_EXCL sidecar lock (`<review_file>.lock`) matching Node & Rust TandemCAD."""
+    """Shared cross-process O_EXCL sidecar lock (`<review_file>.lock`) matching Node & Rust TandemCAD.
+
+    Stale-lock recovery is serialized behind an exclusive `<review_file>.lock.reclaim` guard with
+    single-fd fstat and rejects symlinked lock files.
+    """
     ws = workspace.resolve()
     rel_segs = list(review_file.relative_to(ws).parts)
     _assert_no_symlinks(ws, rel_segs)
@@ -75,33 +79,66 @@ def _review_lock(workspace: Path, review_file: Path, timeout_s: float = 10.0) ->
         raise ValueError(f"Review parent directory escapes workspace {ws}")
 
     lock_path = review_file.with_name(f"{review_file.name}.lock")
+    reclaim_path = review_file.with_name(f"{review_file.name}.lock.reclaim")
+    if lock_path.is_symlink() or reclaim_path.is_symlink():
+        raise ValueError(f"Refusing symlinked review lock {lock_path}")
+
     token = f"{os.getpid()}:{secrets.token_hex(8)}"
     deadline = time.monotonic() + timeout_s
-    while True:
+
+    def _create_lock() -> bool:
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             try:
                 os.write(fd, f"{token}\n{time.time():.3f}\n".encode("utf-8"))
             finally:
                 os.close(fd)
-            break
+            return True
         except FileExistsError:
+            return False
+
+    while True:
+        if _create_lock():
+            break
+        if lock_path.is_symlink():
+            raise ValueError(f"Refusing symlinked review lock {lock_path}")
+        acquired_via_reclaim = False
+        try:
+            rfd = os.open(reclaim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(rfd)
             try:
-                age = time.time() - lock_path.stat().st_mtime
-            except FileNotFoundError:
-                continue
-            if age > LOCK_STALE_S:
+                is_stale = False
                 try:
-                    cur = lock_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-                    stale_tok = cur[0] if cur else ""
-                    check = lock_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-                    if not stale_tok or (check and check[0] == stale_tok):
-                        lock_path.unlink()
+                    lfd = os.open(lock_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    try:
+                        st = os.fstat(lfd)
+                        is_stale = (time.time() - st.st_mtime) > LOCK_STALE_S
+                    finally:
+                        os.close(lfd)
                 except OSError:
                     pass
-            if time.monotonic() >= deadline:
-                raise ReviewConflictError(f"Timed out waiting for review lock {lock_path}") from None
-            time.sleep(0.025)
+                if is_stale:
+                    try:
+                        lock_path.unlink()
+                    except OSError:
+                        pass
+                    acquired_via_reclaim = _create_lock()
+            finally:
+                try:
+                    reclaim_path.unlink()
+                except OSError:
+                    pass
+        except FileExistsError:
+            try:
+                if (time.time() - reclaim_path.stat().st_mtime) > LOCK_STALE_S * 2:
+                    reclaim_path.unlink()
+            except OSError:
+                pass
+        if acquired_via_reclaim:
+            break
+        if time.monotonic() >= deadline:
+            raise ReviewConflictError(f"Timed out waiting for review lock {lock_path}") from None
+        time.sleep(0.025)
     try:
         yield
     finally:
@@ -121,13 +158,26 @@ def resolve_model_rel(workspace: Path, model_path: str) -> str:
         raise ValueError("Model path must be non-empty.")
     p = Path(raw)
     if p.is_absolute():
-        try:
-            rel_p = p.resolve().relative_to(ws)
-        except ValueError:
-            raise ValueError(f"Model path {raw!r} is outside workspace {ws}") from None
+        # Check relative segments BEFORE resolving symlinks so an absolute symlink inside the workspace is rejected.
+        rel_p: Path | None = None
+        for base in (workspace, ws):
+            try:
+                rel_p = p.relative_to(base)
+                break
+            except ValueError:
+                continue
+        if rel_p is None:
+            # Allow canonicalized alias prefixes (e.g. /var -> /private/var on macOS) only if leaf itself is not a symlink.
+            if p.is_symlink():
+                raise ValueError(f"Symlink model path rejected: {raw!r}")
+            try:
+                rel_p = p.resolve().relative_to(ws)
+            except ValueError:
+                raise ValueError(f"Model path {raw!r} is outside workspace {ws}") from None
         segs = list(rel_p.parts)
-        if not segs or any(s.startswith(".") for s in segs):
+        if not segs or any(s in (".", "..") or s.startswith(".") for s in segs):
             raise ValueError(f"Invalid model path {raw!r}")
+        _assert_no_symlinks(ws, segs)
     else:
         norm = raw.replace("\\", "/")
         while norm.startswith("./"):
@@ -409,7 +459,9 @@ def reply_comment(workspace: Path, model_path: str, comment_id: str, *, by: str,
         if cur_sha:
             entry["rev"] = cur_sha
         c.setdefault("thread", []).append(entry)
-        c["updated"] = now
+        # Never overwrite `updated` on a human-closed (fixed/wontfix) pin; mergeDocs still unions thread[].
+        if c.get("status") not in CLOSED_STATUSES:
+            c["updated"] = now
         doc["version"] = int(doc.get("version") or 0) + 1
         _write_doc_atomic(ws, rpath, doc)
         return {"file": rel, "version": doc["version"], "comment": c}

@@ -106,7 +106,7 @@ class LocalBackend:
         require_lease: bool = False,
     ) -> tuple[dict[str, Any], bool]:
         try:
-            clean_script = jobs.validate_script_path(script, allowed_roots=self.allowed_roots)
+            clean_script = jobs.validate_script_path(script, cwd=cwd, allowed_roots=self.allowed_roots)
         except ValueError as exc:
             raise BackendError(str(exc), exit_code=EXIT_USAGE) from None
 
@@ -297,7 +297,9 @@ class ParallelsBackend:
         require_lease: bool = True,
     ) -> tuple[dict[str, Any], bool]:
         try:
-            clean_script = jobs.validate_script_path(script, allowed_roots=self.allowed_roots)
+            clean_script = jobs.validate_script_path(
+                script, cwd=cwd, allowed_roots=self.allowed_roots, share_drive=self.share_drive
+            )
         except ValueError as exc:
             raise BackendError(str(exc), exit_code=EXIT_USAGE) from None
 
@@ -349,6 +351,13 @@ class ParallelsBackend:
             return manifest, False
 
         job_id = manifest["job_id"]
+        # Re-check drain barrier AFTER creating the queued manifest (which `vm.py stop` inspects)
+        # so a concurrent `stop --release-lease` cannot enter drain and race past our launch.
+        drain = vm.read_drain_state(self.leases_dir)
+        if drain is not None:
+            err = f"VM is draining ({drain.get('reason') or 'shutdown in progress'}); refusing job launch"
+            jobs.update_job(self.logs_dir, job_id, status="failed", error=err)
+            raise BackendError(err, exit_code=EXIT_BUSY)
         try:
             info = vm.vm_info(self.vm_name)
         except SystemExit as exc:

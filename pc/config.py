@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 import os
 import subprocess
+import tempfile
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -162,17 +163,19 @@ def claims_dir_from_config(cfg: dict[str, Any] | None = None, *, env: dict[str, 
 
 
 def heavy_lock_from_config(cfg: dict[str, Any] | None = None, *, env: dict[str, str] | None = None) -> Path:
-    """Resolve heavy-solve lock path, respecting FEA_SOLVE_LOCK and existing legacy lock."""
+    """Resolve heavy-solve lock path: FEA_SOLVE_LOCK > explicit config > C:\\joe\\.fea_solve.lock > %TEMP%\\fea_solve.lock."""
     environ = os.environ if env is None else env
     if environ.get("FEA_SOLVE_LOCK"):
         return Path(environ["FEA_SOLVE_LOCK"])
     c = load_config(env=environ) if cfg is None else cfg
-    target = Path(c["machine"]["heavy_solve_lock"])
+    configured = str(c["machine"].get("heavy_solve_lock") or "").strip()
+    if configured:
+        return Path(configured)
     if os.name == "nt":
-        legacy = Path(r"C:\joe\.fea_solve.lock")
-        if legacy.parent.exists() and not target.parent.exists():
-            return legacy
-    return target
+        if os.path.isdir(r"C:\joe"):
+            return Path(r"C:\joe\.fea_solve.lock")
+        return Path(os.path.join(environ.get("TEMP") or tempfile.gettempdir(), "fea_solve.lock"))
+    return Path(tempfile.gettempdir()) / "fea_solve.lock"
 
 
 def guest_repo_share_from_config(cfg: dict[str, Any] | None = None, *, env: dict[str, str] | None = None) -> str:

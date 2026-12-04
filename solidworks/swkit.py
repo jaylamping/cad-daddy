@@ -246,6 +246,10 @@ def _verify_export(path):
             if len(raw) == 84 + 50 * n:
                 if n == 0:
                     raise Failed(f'export check failed: {p} binary STL has 0 triangles')
+                for idx in range(n):
+                    vals = struct.unpack_from('<12f', raw, 84 + 50 * idx)
+                    if not all(math.isfinite(v) for v in vals):
+                        raise Failed(f'export check failed: {p} binary STL triangle {idx} has non-finite float')
                 return
         verts = 0
         for ln in raw.decode('ascii', 'ignore').splitlines():

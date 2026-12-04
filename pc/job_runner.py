@@ -196,7 +196,12 @@ def run_job(job_dir: Path, logs_dir: Path) -> int:
         return 1
 
     try:
-        script = validate_script_path(str(mf["script"]))
+        from config import allowed_script_roots_from_config  # noqa: E402
+        script = validate_script_path(
+            str(mf["script"]),
+            cwd=str(mf.get("cwd") or ""),
+            allowed_roots=allowed_script_roots_from_config(cfg),
+        )
     except ValueError as exc:
         _safe_update(
             logs_dir,

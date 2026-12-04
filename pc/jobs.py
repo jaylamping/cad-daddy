@@ -47,8 +47,19 @@ def validate_job_id(job_id: str) -> str:
     return job_id
 
 
-def validate_script_path(script: str, *, allowed_roots: list[Path] | None = None) -> str:
-    """Reject Python interpreter flags (-c/-m), non-.py scripts, and scripts outside allowed_roots."""
+def validate_script_path(
+    script: str,
+    *,
+    cwd: str = "",
+    allowed_roots: list[Path] | None = None,
+    share_drive: str = "Z:",
+    host_home: Path | None = None,
+) -> str:
+    """Reject Python interpreter flags (-c/-m), non-.py scripts, and scripts outside allowed_roots.
+
+    Relative scripts are resolved against `cwd` when provided (never against the server's own working dir),
+    and Windows share paths (e.g. Z:\\...) on macOS/POSIX are mapped back under $HOME before allowlist checks.
+    """
     raw = (script or "").strip()
     if not raw:
         raise ValueError("Script path must be non-empty.")
@@ -59,13 +70,45 @@ def validate_script_path(script: str, *, allowed_roots: list[Path] | None = None
     if not raw.lower().endswith(".py"):
         raise ValueError(f"Refusing script {raw!r}: only .py script paths are allowed.")
     is_win_path = bool(re.match(r"^[A-Za-z]:[\\/]", raw) or raw.startswith("\\\\"))
-    if allowed_roots and (os.name == "nt" or not is_win_path):
-        resolved = Path(raw).expanduser().resolve()
+    if allowed_roots:
         roots = [Path(r).expanduser().resolve() for r in allowed_roots]
+        if os.name != "nt" and is_win_path:
+            drive = share_drive.rstrip("\\/").lower()
+            norm_win = raw.replace("/", "\\")
+            if not norm_win.lower().startswith(drive + "\\"):
+                raise ValueError(
+                    f"Refusing guest Windows script {raw!r}: only scripts under share drive {share_drive}\\ "
+                    f"mapping into allowed_script_roots are permitted."
+                )
+            rel_parts = [p for p in norm_win[len(drive) + 1:].split("\\") if p]
+            home = Path.home() if host_home is None else host_home
+            resolved = home.joinpath(*rel_parts).resolve()
+            if not any(resolved == root or root in resolved.parents for root in roots):
+                raise ValueError(
+                    f"Refusing script {raw!r} (maps to {str(resolved)!r}): outside allowed script roots {[str(r) for r in roots]}."
+                )
+            return raw
+        p = Path(raw).expanduser()
+        if not p.is_absolute() and cwd:
+            cwd_clean = cwd.strip()
+            cwd_is_win = bool(re.match(r"^[A-Za-z]:[\\/]", cwd_clean) or cwd_clean.startswith("\\\\"))
+            if os.name != "nt" and cwd_is_win:
+                drive = share_drive.rstrip("\\/").lower()
+                norm_cwd = cwd_clean.replace("/", "\\")
+                if not norm_cwd.lower().startswith(drive + "\\"):
+                    raise ValueError(f"Refusing relative script {raw!r} with non-share Windows cwd {cwd!r}.")
+                rel_cwd = [seg for seg in norm_cwd[len(drive) + 1:].split("\\") if seg]
+                base = (Path.home() if host_home is None else host_home).joinpath(*rel_cwd)
+            else:
+                base = Path(cwd_clean).expanduser()
+            resolved = (base / p).resolve()
+        else:
+            resolved = p.resolve()
         if not any(resolved == root or root in resolved.parents for root in roots):
             raise ValueError(
                 f"Refusing script {str(resolved)!r}: outside allowed script roots {[str(r) for r in roots]}."
             )
+        return str(resolved)
     return raw
 
 
@@ -390,14 +433,41 @@ def read_job(
         ):
             lost_reason = f"local runner pid {data['runner_pid']} exited unexpectedly"
         if lost_reason:
-            data["status"] = "lost"
-            data["error"] = data.get("error") or lost_reason
             try:
-                update_job(logs_dir, job_id, status="lost", error=data["error"], finished_at=round(t, 3))
-                append_event(logs_dir, "job_lost", {"job_id": job_id, "reason": lost_reason}, now=t)
+                updated, changed = update_job_if_nonterminal(
+                    logs_dir,
+                    job_id,
+                    status="lost",
+                    error=data.get("error") or lost_reason,
+                    finished_at=round(t, 3),
+                )
+                if changed:
+                    append_event(logs_dir, "job_lost", {"job_id": job_id, "reason": lost_reason}, now=t)
+                return updated
             except Exception:
                 pass
     return data
+
+
+def update_job_if_nonterminal(logs_dir: Path, job_id: str, **fields: Any) -> tuple[dict[str, Any], bool]:
+    """Atomically update a job manifest ONLY if its current status under _jobs_mutex is non-terminal."""
+    last_err: Exception | None = None
+    for attempt in range(4):
+        try:
+            with _jobs_mutex(logs_dir):
+                p = manifest_path(logs_dir, job_id)
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if data.get("status") in TERMINAL_STATES:
+                    return data, False
+                data.update(fields)
+                _write_json_atomic(p, data)
+                return data, True
+        except (OSError, ValueError, TimeoutError) as exc:
+            last_err = exc
+            if attempt == 3:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+    raise RuntimeError(f"Failed to update job {job_id}: {last_err}")
 
 
 def update_job(logs_dir: Path, job_id: str, **fields: Any) -> dict[str, Any]:
