@@ -32,3 +32,23 @@ Use this protocol for Gate 2 / Gate 3 reviews (typically a frontier model review
 4. **Actionable Follow-Up**
    - If fixes are corrections (radius, thickness, missing convergence step, wrong load face), emit numbered, step-by-step instructions with expected hand numbers for the builder.
    - If you are writing a 4th round of tweaks or the load path itself is broken, escalate back to a **planner/redesign** pass rather than nudging dimensions.
+
+## TandemCAD 3D Physical-Print Pin Loop (`cad review`)
+
+When a human leaves 3D defect pins in TandemCAD (stored in `<workspace>/.tandemcad/reviews/<model-path>.json`, Schema 2, in model-frame mm), drive the loop via `cad review`:
+
+```bash
+# 1. List open pins and check whether each pin's rev SHA matches the current model on disk
+cad review list --workspace /path/to/product-repo --status open --json
+
+# 2. Claim a pin before modifying the CAD script
+cad review claim cad/exports/arm/bracket.stl <comment_id> --by <agent-id> --workspace /path/to/product-repo
+
+# 3. Fix the CAD script (using anchor.p / anchor.n in model-frame mm), run via `cad job submit`, re-export STL/STEP
+
+# 4. Propose the fix (automatically hashes the updated STL/STEP and stamps proposal.rev)
+cad review propose cad/exports/arm/bracket.stl <comment_id> --by <agent-id> --note "Thickened boss by 1.5 mm" --workspace /path/to/product-repo
+```
+
+- **Never set `fixed` or `wontfix`:** only the human reviewer closes pins in TandemCAD after inspecting the updated model or physical print.
+- **Model-frame rule:** `anchor.p` and `anchor.n` match `swkit.export()` STL/STEP exports 1:1 (mm, `swSTLDontTranslateToPositive`); never trust coordinates pinned on a slicer-reoriented 3MF plate file.

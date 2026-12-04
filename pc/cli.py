@@ -38,6 +38,7 @@ from backends import (  # noqa: E402
 )
 from config import git_sha, load_config, logs_dir_from_config, vm_leases_dir_from_config  # noqa: E402
 from jobs import SCHEMA_VERSION, TERMINAL_STATES  # noqa: E402
+import reviews  # noqa: E402
 import server  # noqa: E402
 import tunnel  # noqa: E402
 import vm  # noqa: E402
@@ -119,6 +120,7 @@ def build_contract(cfg: dict[str, Any]) -> dict[str, Any]:
             "cad job wait <job_id> [--poll 2] [--timeout-s 0] [--json]": "Poll until terminal state (succeeded/failed/cancelled/lost); exits 5 on timeout.",
             "cad job cancel <job_id> [--reason ...] [--json]": "Request cooperative cancellation of a running or queued detached job.",
             "cad inspect <stl> [sheet.py args...]": "Render 8-view picture sheet, printability check, or mesh diff via solidworks/sheet.py.",
+            "cad review <list|show|claim|reply|propose|suggest> [--workspace .] [--json]": "Read and reply to TandemCAD Schema 2 3D review pins in .tandemcad/reviews/ (human-only fixed/wontfix enforced).",
             "cad serve [--host 127.0.0.1] [--port 8443] [--cors-origin <url>]": "Expose the versioned /v1 HTTP JSON API (bearer-token authenticated).",
             "cad tunnel <status|up|down> [--port 8443] [--path /cad]": "Optional Tailscale Serve HTTPS helper for `cad serve` (removes only its own route on `down`).",
         },
@@ -361,6 +363,83 @@ def _cmd_job(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         return EXIT_OK
 
     return EXIT_USAGE
+
+
+def _cmd_review(args: argparse.Namespace) -> int:
+    ws = Path(args.workspace).expanduser()
+    sub = args.review_cmd
+    try:
+        if sub == "list":
+            res = reviews.list_reviews(ws, status_filter=args.status)
+            if args.json:
+                _emit({"ok": True, **res}, as_json=True)
+                return EXIT_OK
+            if not res["models"]:
+                print(f"(no TandemCAD reviews in {res['workspace']}/.tandemcad/reviews)")
+                return EXIT_OK
+            for m in res["models"]:
+                print(f"{m['file']}  (v{m['version']}, {len(m['matching_comments'])}/{m['total_comments']} matching)")
+                for c in m["matching_comments"]:
+                    p = c.get("anchor", {}).get("p", [0, 0, 0])
+                    stale = " [STALE]" if c.get("stale") else ""
+                    print(f"  [{c.get('status')}/{c.get('severity')}] {c.get('id')} on {c.get('part')} @ ({p[0]}, {p[1]}, {p[2]}) mm{stale}: {c.get('text')}")
+                    if c.get("fix"):
+                        print(f"      fix: {c['fix']}")
+            return EXIT_OK
+
+        if sub == "show":
+            res = reviews.show_review(ws, args.model_path)
+            if args.json:
+                _emit({"ok": True, **res}, as_json=True)
+                return EXIT_OK
+            print(f"{res['file']} (v{res['version']}, current_sha={(res['current_sha'] or 'missing')[:12]})")
+            for c in res["comments"]:
+                p = c.get("anchor", {}).get("p", [0, 0, 0])
+                n = c.get("anchor", {}).get("n", [0, 0, 1])
+                stale = " [STALE]" if c.get("stale") else ""
+                print(f"  [{c.get('status')}/{c.get('severity')}] {c.get('id')} part={c.get('part')} p={p} n={n}{stale}")
+                print(f"      text: {c.get('text')}")
+                if c.get("fix"):
+                    print(f"      fix:  {c['fix']}")
+            return EXIT_OK
+
+        if sub == "claim":
+            res = reviews.claim_comment(ws, args.model_path, args.comment_id, by=args.by)
+            _emit({"ok": True, **res}, as_json=args.json, text=f"claimed {args.comment_id} on {res['file']} (v{res['version']})")
+            return EXIT_OK
+
+        if sub == "reply":
+            res = reviews.reply_comment(ws, args.model_path, args.comment_id, by=args.by, text=args.text)
+            _emit({"ok": True, **res}, as_json=args.json, text=f"replied to {args.comment_id} on {res['file']} (v{res['version']})")
+            return EXIT_OK
+
+        if sub == "propose":
+            res = reviews.propose_fix(ws, args.model_path, args.comment_id, by=args.by, note=args.note)
+            _emit({"ok": True, **res}, as_json=args.json, text=f"proposed fix for {args.comment_id} on {res['file']} (rev={res['rev'][:12]}, v{res['version']})")
+            return EXIT_OK
+
+        if sub == "suggest":
+            res = reviews.suggest_comment(
+                ws,
+                args.model_path,
+                part=args.part,
+                p=args.p,
+                n=args.n,
+                severity=args.severity,
+                text=args.text,
+                fix=args.fix,
+                agent=args.agent,
+                model_name=args.model_name,
+            )
+            _emit({"ok": True, **res}, as_json=args.json, text=f"suggested {res['comment']['id']} on {res['file']} (v{res['version']})")
+            return EXIT_OK
+        return EXIT_USAGE
+    except FileNotFoundError as exc:
+        raise BackendError(str(exc), exit_code=EXIT_ERROR) from None
+    except TimeoutError as exc:
+        raise BackendError(str(exc), exit_code=EXIT_BUSY) from None
+    except ValueError as exc:
+        raise BackendError(str(exc), exit_code=EXIT_USAGE) from None
 
 
 def _cmd_serve(cfg: dict[str, Any], args: argparse.Namespace) -> int:
@@ -607,6 +686,52 @@ def build_parser(cfg: dict[str, Any]) -> argparse.ArgumentParser:
     p_jc.add_argument("job_id")
     p_jc.add_argument("--reason", default="user requested")
 
+    p_rev = sub.add_parser(
+        "review",
+        parents=[common],
+        help="Read, claim, reply to, or propose fixes for TandemCAD 3D review pins (.tandemcad/reviews/)",
+    )
+    rsub = p_rev.add_subparsers(dest="review_cmd", required=True)
+    p_rl = rsub.add_parser("list", parents=[common], help="List TandemCAD review pins across a workspace")
+    p_rl.add_argument("--workspace", default=".", help="Workspace root containing .tandemcad/reviews/")
+    p_rl.add_argument("--status", default="open", help="Filter by status: open | claimed | proposed | suggested | fixed | wontfix | all")
+
+    p_rs = rsub.add_parser("show", parents=[common], help="Show all pins for one model path")
+    p_rs.add_argument("model_path", help="Workspace-relative path to the reviewed STL/STEP/3MF/GLB")
+    p_rs.add_argument("--workspace", default=".", help="Workspace root")
+
+    p_rc = rsub.add_parser("claim", parents=[common], help="Mark an open pin as claimed by an agent")
+    p_rc.add_argument("model_path")
+    p_rc.add_argument("comment_id")
+    p_rc.add_argument("--by", required=True, help="Agent or session identifier claiming the pin")
+    p_rc.add_argument("--workspace", default=".")
+
+    p_rr = rsub.add_parser("reply", parents=[common], help="Append a reply to a pin's thread")
+    p_rr.add_argument("model_path")
+    p_rr.add_argument("comment_id")
+    p_rr.add_argument("--by", required=True)
+    p_rr.add_argument("--text", required=True)
+    p_rr.add_argument("--workspace", default=".")
+
+    p_rp = rsub.add_parser("propose", parents=[common], help="Mark a pin proposed and stamp the re-exported model's current SHA-256")
+    p_rp.add_argument("model_path")
+    p_rp.add_argument("comment_id")
+    p_rp.add_argument("--by", required=True)
+    p_rp.add_argument("--note", default="", help="Brief description of the fix")
+    p_rp.add_argument("--workspace", default=".")
+
+    p_rg = rsub.add_parser("suggest", parents=[common], help="Add a new agent-suggested pin in model-frame mm")
+    p_rg.add_argument("model_path")
+    p_rg.add_argument("--part", required=True, help="Part/node path inside the model")
+    p_rg.add_argument("--p", required=True, help="Anchor point x,y,z in model-frame mm")
+    p_rg.add_argument("--n", default="0,0,1", help="Surface normal nx,ny,nz")
+    p_rg.add_argument("--severity", choices=reviews.SEVERITIES, default="major")
+    p_rg.add_argument("--text", required=True)
+    p_rg.add_argument("--fix", default="")
+    p_rg.add_argument("--agent", required=True, help="Agent name")
+    p_rg.add_argument("--model-name", default="", help="Optional LLM model identifier")
+    p_rg.add_argument("--workspace", default=".")
+
     p_serve = sub.add_parser(
         "serve",
         parents=[common],
@@ -700,6 +825,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_doctor(cfg, args)
         if args.cmd == "job":
             return _cmd_job(cfg, args)
+        if args.cmd == "review":
+            return _cmd_review(args)
         if args.cmd == "serve":
             return _cmd_serve(cfg, args)
         if args.cmd == "tunnel":
