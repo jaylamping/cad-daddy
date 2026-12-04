@@ -1,7 +1,8 @@
 """Unified, environment-agnostic `cad` CLI for cad-daddy.
 
-Designed for both humans and AI agents across any harness (T3 Code, Claude Code, Codex, Antigravity, OpenCode, Pi)
-and any transport (local Parallels joey-vm, native Windows workstation, or remote HTTP/Tailscale endpoint).
+Designed for both humans and AI agents across any harness (T3 Code, Claude Code, Codex, Antigravity, OpenCode, Pi),
+any CAD kernel adapter (SolidWorks today; FreeCAD/CadQuery/Fusion extensible), and any transport (local Parallels VM,
+native Windows workstation, or remote HTTP/Tailscale endpoint).
 
 Run `cad contract` (or `cad contract --json`) for the complete machine-readable interface specification.
 """
@@ -77,8 +78,8 @@ def build_contract(cfg: dict[str, Any]) -> dict[str, Any]:
             "leases_dir": str(vm_leases_dir_from_config(cfg)),
         },
         "mandatory_rules": [
-            "Every agent using joey-vm MUST acquire a tokenized lease (`cad vm lease acquire <id> --thread-id <tid>`) and release it when finished.",
-            "Use `cad job submit` + `cad job wait` for SolidWorks/FEA scripts instead of blocking `prlctl exec`; the guest runner keeps the lease alive during long solves and survives harness timeouts.",
+            "Every agent using a shared CAD VM MUST acquire a tokenized lease (`cad vm lease acquire <id> --thread-id <tid>`) and release it when finished.",
+            "Use `cad job submit` + `cad job wait` for CAD/FEA scripts instead of blocking `prlctl exec`; the guest runner keeps the lease alive during long solves and survives harness timeouts.",
             "Pass `--request-id <unique-id>` to `cad job submit` for idempotent retries without spawning duplicate SolidWorks instances.",
             "Never wrap SolidWorks scripts in a bare shell `timeout`; use `cad job cancel <job_id>` if a job must stop.",
             "All STL/STEP exports use mm in model frame (swSTLDontTranslateToPositive); never pin coordinates on a slicer-reoriented 3MF.",
@@ -86,7 +87,7 @@ def build_contract(cfg: dict[str, Any]) -> dict[str, Any]:
         "commands": {
             "cad contract [--json]": "Print this interface contract.",
             "cad doctor [--json]": "Inspect backend, VM, RAM budget, SolidWorks, leases, logs, and optional tunnel health.",
-            "cad vm <status|start|stop|exec|selftest|lease>": "Manage Parallels joey-vm and mandatory tokenized VM leases.",
+            "cad vm <status|start|stop|exec|selftest|lease>": "Manage the local Parallels CAD VM and mandatory tokenized VM leases.",
             "cad job submit --script <path> [--request-id <id>] [--lease <id>] [--token <tok>] [--wait] [-- <args>]": "Submit a detached SolidWorks/Python job (idempotent by request-id).",
             "cad job status <job_id> [--json]": "Read current job manifest, PIDs, heartbeat age, exit code, and stall files.",
             "cad job list [--limit N] [--json]": "List recent jobs newest-first.",
@@ -422,7 +423,7 @@ def build_parser(cfg: dict[str, Any]) -> argparse.ArgumentParser:
         help="Submit, inspect, stream logs from, wait on, or cancel detached CAD/FEA jobs",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "Detached jobs run inside joey-vm (or locally/remotely) with automatic lease heartbeats,\n"
+            "Detached jobs run inside the CAD VM (or locally/remotely) with automatic lease heartbeats,\n"
             "fast local C:\\Temp scratch, and persistent logs under ~/.cad-daddy/logs/jobs/<job_id>/."
         ),
     )
@@ -483,7 +484,7 @@ def build_parser(cfg: dict[str, Any]) -> argparse.ArgumentParser:
     tsub.add_parser("down", parents=[common], help="Remove Tailscale Serve forwarding (`tailscale serve reset`)")
 
     # Pass-through subcommands registered for --help visibility (forwarded before full parse when invoked directly)
-    sub.add_parser("vm", help="Manage Parallels joey-vm and mandatory tokenized leases (delegates to pc/vm.py)")
+    sub.add_parser("vm", help="Manage local Parallels CAD VM and mandatory tokenized leases (delegates to pc/vm.py)")
     sub.add_parser("inspect", help="STL picture sheets, printability, and mesh diff (delegates to solidworks/sheet.py)")
 
     return parser

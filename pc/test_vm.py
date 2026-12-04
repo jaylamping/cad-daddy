@@ -227,11 +227,11 @@ def test_build_exec_command_never_uses_unsupported_cwd_flag():
 def test_start_refuses_running_vm_below_requested_profile_ram(tmp_path: Path, monkeypatch):
     d = tmp_path / "leases"
     monkeypatch.setenv("CAD_VM_LEASES_DIR", str(d))
-    monkeypatch.setattr(vm, "vm_info", lambda name: {"state": "running", "mem_mb": 24 * 1024, "cpus": 12, "name": name})
-    cfg = vm.load_config()
+    monkeypatch.setattr(vm, "vm_info", lambda name: {"state": "running", "mem_mb": 16 * 1024, "cpus": 8, "name": name})
+    cfg = vm.load_config(include_user=False)
     args = SimpleNamespace(
         profile="fea", mem_gb=None, cpus=None, wait=False, wait_s=10.0, force=False,
         lease=None, token=None, thread_id="", harness="t3-code", model="", task="", ttl_s=None,
     )
-    with pytest.raises(SystemExit, match="already running at 24 GiB RAM, which is below requested 48 GiB"):
+    with pytest.raises(SystemExit, match="already running at 16 GiB RAM, which is below requested 32 GiB"):
         vm.cmd_start(cfg, "Windows 11", args)

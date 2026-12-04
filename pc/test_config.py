@@ -6,10 +6,11 @@ import config
 
 
 def test_defaults_load_repo_toml():
-    cfg = config.load_config(env={})
-    assert cfg["machine"]["primary"] == "joey-vm"
+    cfg = config.load_config(env={}, include_user=False)
+    assert cfg["machine"]["primary"] == "local"
     assert cfg["machine"]["min_free_gb"] == 8.0
     assert cfg["vm"]["name"] == "Windows 11"
+    assert cfg["vm"]["omlx_health_url"] == ""
     assert set(cfg["vm"]["profiles"]) >= {"slice", "model", "fea", "heavy"}
     assert "AL6061" in cfg["materials"]
     assert "PA_CF" in cfg["materials"]
@@ -21,12 +22,12 @@ def test_explicit_toml_overlay_and_env_precedence(tmp_path: Path):
         '[machine]\nmin_free_gb = 12.5\nheavy_nodes = 150000\n[vm]\nname = "CAD-Win"\n',
         encoding="utf-8",
     )
-    cfg = config.load_config(custom, env={"CAD_MIN_FREE_GB": "6.0", "CAD_VM_NAME": "Env-VM"})
+    cfg = config.load_config(custom, env={"CAD_MIN_FREE_GB": "6.0", "CAD_VM_NAME": "Env-VM"}, include_user=False)
     assert cfg["machine"]["min_free_gb"] == 6.0
     assert cfg["machine"]["heavy_nodes"] == 150000
     assert cfg["vm"]["name"] == "Env-VM"
     # Unoverridden profiles remain intact via deep merge
-    assert cfg["vm"]["profiles"]["model"]["mem_gb"] == 24
+    assert cfg["vm"]["profiles"]["model"]["mem_gb"] == 16
 
 
 def test_claims_dir_env_precedence(tmp_path: Path):

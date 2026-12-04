@@ -45,7 +45,7 @@ from typing import Any
 _PC_DIR = Path(__file__).resolve().parent
 if str(_PC_DIR) not in sys.path:
     sys.path.insert(0, str(_PC_DIR))
-from config import load_config, vm_leases_dir_from_config  # noqa: E402
+from config import guest_repo_share_from_config, load_config, vm_leases_dir_from_config  # noqa: E402
 
 LEASE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 MUTEX_NAME = ".leases.mutex"
@@ -467,9 +467,9 @@ def _require_and_beat_lease(
     lid, tok = _resolve_lease_creds(lease_id, owner_token)
     if not lid or not tok:
         raise SystemExit(
-            "Refusing to run in joey-vm without an active VM lease and owner token.\n"
-            "Every agent interacting with joey-vm MUST acquire and maintain a lease:\n"
-            "  python3 pc/vm.py lease acquire <lease-id> --thread-id <your-thread-id> --harness t3-code --task \"...\"\n"
+            "Refusing to run in the CAD VM without an active VM lease and owner token.\n"
+            "Every agent interacting with the VM MUST acquire and maintain a lease:\n"
+            "  cad vm lease acquire <lease-id> --thread-id <your-thread-id> --harness t3-code --task \"...\"\n"
             "Then pass `--lease <lease-id> --token <owner_token>` (or set CAD_VM_LEASE and CAD_VM_LEASE_TOKEN)."
         )
     beat_lease(leases_dir, lid, owner_token=tok, now=now)
@@ -517,20 +517,26 @@ def check_memory_fit(
     host_reserve_gb: float = 16.0,
     *,
     omlx_known: bool = True,
+    omlx_configured: bool = True,
 ) -> tuple[bool, str]:
     projected = vm_mem_gb + omlx_gb + host_reserve_gb
     headroom = host_total_gb - projected
-    omlx_note = f"oMLX {omlx_gb:.1f} GiB" if omlx_known else "oMLX unreachable (assumed 0 GiB)"
+    if not omlx_configured:
+        extra = ""
+    elif omlx_known:
+        extra = f" + local LLM {omlx_gb:.1f} GiB"
+    else:
+        extra = " + local LLM unreachable (assumed 0 GiB)"
     if headroom < 0:
         return (
             False,
-            f"VM ({vm_mem_gb:.0f} GiB) + {omlx_note} + host reserve ({host_reserve_gb:.0f} GiB) = "
+            f"VM ({vm_mem_gb:.0f} GiB){extra} + host reserve ({host_reserve_gb:.0f} GiB) = "
             f"{projected:.1f} GiB exceeds {host_total_gb:.0f} GiB host RAM by {-headroom:.1f} GiB. "
-            "Use a smaller --profile, unload an idle oMLX model, or pass --force.",
+            "Use a smaller --profile, free host RAM, or pass --force.",
         )
     return (
         True,
-        f"fits: VM {vm_mem_gb:.0f} GiB + {omlx_note} + reserve {host_reserve_gb:.0f} GiB "
+        f"fits: VM {vm_mem_gb:.0f} GiB{extra} + reserve {host_reserve_gb:.0f} GiB "
         f"= {projected:.1f} / {host_total_gb:.0f} GiB ({headroom:.1f} GiB spare)",
     )
 
@@ -543,15 +549,16 @@ def host_total_ram_gb() -> float:
         return 0.0
 
 
-def omlx_loaded_memory(health_url: str) -> dict[str, Any] | None:
+def omlx_loaded_memory(health_url: str, key_file: str = "") -> dict[str, Any] | None:
     if not health_url:
         return None
     headers: dict[str, str] = {}
-    key_file = Path.home() / ".config" / "opencode" / "omlx.key"
-    if key_file.is_file():
-        key = key_file.read_text(encoding="utf-8").strip()
-        if key:
-            headers["Authorization"] = f"Bearer {key}"
+    if key_file:
+        kf = Path(key_file).expanduser()
+        if kf.is_file():
+            key = kf.read_text(encoding="utf-8").strip()
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
     try:
         req = urllib.request.Request(health_url, headers=headers)
         with urllib.request.urlopen(req, timeout=2.0) as resp:
@@ -702,7 +709,8 @@ def cmd_lease(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 def cmd_status(cfg: dict[str, Any], vm_name: str) -> int:
     info = vm_info(vm_name)
     host_gb = host_total_ram_gb()
-    omlx = omlx_loaded_memory(cfg["vm"].get("omlx_health_url", ""))
+    omlx_url = str(cfg["vm"].get("omlx_health_url", "") or "").strip()
+    omlx = omlx_loaded_memory(omlx_url, str(cfg["vm"].get("omlx_key_file", "") or ""))
     leases_dir = vm_leases_dir_from_config(cfg)
     mem_gb = (info["mem_mb"] or 0) / 1024.0
     print(f"VM:        {info['name'] or vm_name} ({info['id'] or '?'})")
@@ -712,10 +720,11 @@ def cmd_status(cfg: dict[str, Any], vm_name: str) -> int:
         print(f"IPs:       {', '.join(info['ips'])}")
     if host_gb > 0:
         print(f"Host RAM:  {host_gb:.1f} GiB total")
-    if omlx is not None:
-        print(f"oMLX pool: {omlx['memory_gb']:.1f} GiB ({omlx['loaded_count']} model(s) loaded)")
-    else:
-        print("oMLX pool: unreachable (not included in budget)")
+    if omlx_url:
+        if omlx is not None:
+            print(f"Local LLM: {omlx['memory_gb']:.1f} GiB ({omlx['loaded_count']} model(s) loaded)")
+        else:
+            print("Local LLM: unreachable (not included in budget)")
     if host_gb > 0:
         ok, msg = check_memory_fit(
             mem_gb,
@@ -723,6 +732,7 @@ def cmd_status(cfg: dict[str, Any], vm_name: str) -> int:
             omlx["memory_gb"] if omlx else 0.0,
             float(cfg["vm"].get("host_reserve_gb", 16.0)),
             omlx_known=omlx is not None,
+            omlx_configured=bool(omlx_url),
         )
         print(f"Budget:    {'OK' if ok else 'TIGHT'} - {msg}")
     if info["state"] == "running":
@@ -776,7 +786,8 @@ def cmd_start(cfg: dict[str, Any], vm_name: str, args: argparse.Namespace) -> in
             )
 
     host_gb = host_total_ram_gb()
-    omlx = omlx_loaded_memory(cfg["vm"].get("omlx_health_url", ""))
+    omlx_url = str(cfg["vm"].get("omlx_health_url", "") or "").strip()
+    omlx = omlx_loaded_memory(omlx_url, str(cfg["vm"].get("omlx_key_file", "") or ""))
     effective_mem_gb = float(target_mem_gb) if target_mem_gb is not None else (info["mem_mb"] or 0) / 1024.0
     if host_gb > 0 and info["state"] != "running":
         ok, msg = check_memory_fit(
@@ -785,6 +796,7 @@ def cmd_start(cfg: dict[str, Any], vm_name: str, args: argparse.Namespace) -> in
             omlx["memory_gb"] if omlx else 0.0,
             float(cfg["vm"].get("host_reserve_gb", 16.0)),
             omlx_known=omlx is not None,
+            omlx_configured=bool(omlx_url),
         )
         if not ok and not args.force:
             raise SystemExit(f"Refusing to start VM: {msg}")
@@ -831,7 +843,7 @@ def cmd_start(cfg: dict[str, Any], vm_name: str, args: argparse.Namespace) -> in
         _prlctl("start", vm_name)
 
     if args.wait:
-        share = cfg["vm"].get("host_repo_share", "Z:\\")
+        share = guest_repo_share_from_config(cfg)
         print(f"Waiting up to {args.wait_s:.0f}s for guest tools + share ({share})...", flush=True)
         if not wait_guest_ready(vm_name, share_path=share, timeout_s=args.wait_s):
             raise SystemExit(
@@ -924,7 +936,7 @@ def cmd_selftest(cfg: dict[str, Any], vm_name: str, args: argparse.Namespace) ->
     info = vm_info(vm_name)
     if info["state"] != "running":
         raise SystemExit(f"{vm_name} is {info['state']}. Start it first with: python3 pc/vm.py start --profile model")
-    share = args.repo_path or cfg["vm"]["host_repo_share"]
+    share = args.repo_path or guest_repo_share_from_config(cfg)
     exe = _require_prlctl()
     full_cmd = build_exec_command(exe, vm_name, ["python", "solidworks/selftest.py", *args.tests], cwd=share)
     res = subprocess.run(full_cmd)
@@ -933,13 +945,13 @@ def cmd_selftest(cfg: dict[str, Any], vm_name: str, args: argparse.Namespace) ->
 
 def main(argv: list[str] | None = None) -> int:
     cfg = load_config()
-    parser = argparse.ArgumentParser(description="Parallels Windows CAD VM helper (joey-vm)")
+    parser = argparse.ArgumentParser(description="Parallels Windows CAD VM helper")
     parser.add_argument("--vm", default=cfg["vm"]["name"], help="Parallels VM name (default from cad_daddy.toml)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("status", help="Show VM state, host/oMLX RAM budget, active leases, and SolidWorks activity")
+    sub.add_parser("status", help="Show VM state, host RAM budget, active leases, and SolidWorks activity")
 
-    p_lease = sub.add_parser("lease", help="Manage mandatory VM leases (shared between macOS and joey-vm)")
+    p_lease = sub.add_parser("lease", help="Manage mandatory VM leases (shared between host and Windows VM)")
     lsub = p_lease.add_subparsers(dest="lease_cmd", required=True)
     p_la = lsub.add_parser("acquire", help="Acquire a VM lease with your thread/session identity (returns owner_token)")
     p_la.add_argument("lease_id", help="Short unique lease name (e.g. left-arm-fea or session slug)")

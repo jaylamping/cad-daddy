@@ -23,7 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 DEFAULTS: dict[str, Any] = {
     "machine": {
-        "primary": "joey-vm",
+        "primary": "local",
         "min_free_gb": 8.0,
         "heavy_nodes": 200_000,
         "max_nodes": 450_000,
@@ -33,18 +33,19 @@ DEFAULTS: dict[str, Any] = {
     },
     "vm": {
         "name": "Windows 11",
-        "hostname": "joey-vm",
-        "host_repo_share": r"Z:\code\cad-daddy",
+        "hostname": "cad-vm",
+        "host_repo_share": "",
         "leases_dir_posix": "~/.cad-daddy/vm-leases",
         "leases_dir_windows": r"Z:\.cad-daddy\vm-leases",
         "lease_ttl_s": 900,
-        "host_reserve_gb": 16.0,
-        "omlx_health_url": "http://127.0.0.1:6002/health",
+        "host_reserve_gb": 12.0,
+        "omlx_health_url": "",
+        "omlx_key_file": "",
         "profiles": {
-            "slice": {"mem_gb": 16, "cpus": 8, "description": "Slicing and light exports"},
-            "model": {"mem_gb": 24, "cpus": 12, "description": "Modelling, selftest, light FEA"},
-            "fea": {"mem_gb": 48, "cpus": 16, "description": "Contact FEA and sweeps"},
-            "heavy": {"mem_gb": 60, "cpus": 16, "description": "Large FEA runs"},
+            "slice": {"mem_gb": 8, "cpus": 4, "description": "Slicing and light exports"},
+            "model": {"mem_gb": 16, "cpus": 8, "description": "Modelling, selftest, light FEA"},
+            "fea": {"mem_gb": 32, "cpus": 12, "description": "Contact FEA and sweeps"},
+            "heavy": {"mem_gb": 48, "cpus": 16, "description": "Large FEA runs"},
         },
     },
     "logs": {
@@ -90,12 +91,19 @@ def _read_toml(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def load_config(path: str | Path | None = None, *, env: dict[str, str] | None = None) -> dict[str, Any]:
-    """Load merged cad-daddy configuration (defaults <- repo toml <- user toml <- explicit path <- env)."""
+def load_config(
+    path: str | Path | None = None,
+    *,
+    env: dict[str, str] | None = None,
+    include_user: bool = True,
+) -> dict[str, Any]:
+    """Load merged cad-daddy configuration (defaults <- repo toml <- optional ~/.cad-daddy.toml <- explicit path <- env)."""
     environ = os.environ if env is None else env
     cfg = copy.deepcopy(DEFAULTS)
 
-    candidates: list[Path] = [REPO_ROOT / "cad_daddy.toml", Path.home() / ".cad-daddy.toml"]
+    candidates: list[Path] = [REPO_ROOT / "cad_daddy.toml"]
+    if include_user:
+        candidates.append(Path.home() / ".cad-daddy.toml")
     env_cfg = environ.get("CAD_DADDY_CONFIG")
     if env_cfg:
         candidates.append(Path(env_cfg).expanduser())
@@ -160,6 +168,22 @@ def heavy_lock_from_config(cfg: dict[str, Any] | None = None, *, env: dict[str, 
         if legacy.parent.exists() and not target.parent.exists():
             return legacy
     return target
+
+
+def guest_repo_share_from_config(cfg: dict[str, Any] | None = None, *, env: dict[str, str] | None = None) -> str:
+    """Resolve the Windows VM share path for this repository (explicit config or auto-mapped from $HOME -> Z:\\)."""
+    environ = os.environ if env is None else env
+    if environ.get("CAD_GUEST_REPO_SHARE"):
+        return environ["CAD_GUEST_REPO_SHARE"].strip()
+    c = load_config(env=environ) if cfg is None else cfg
+    configured = str(c["vm"].get("host_repo_share") or "").strip()
+    if configured:
+        return configured
+    try:
+        rel = REPO_ROOT.resolve().relative_to(Path.home().resolve())
+        return "Z:\\" + "\\".join(rel.parts) if rel.parts else "Z:\\"
+    except ValueError:
+        return r"Z:\code\cad-daddy"
 
 
 def vm_leases_dir_from_config(cfg: dict[str, Any] | None = None, *, env: dict[str, str] | None = None) -> Path:

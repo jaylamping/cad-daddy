@@ -23,6 +23,7 @@ if str(_PC_DIR) not in sys.path:
 from config import (  # noqa: E402
     api_token_from_config,
     git_sha,
+    guest_repo_share_from_config,
     logs_dir_from_config,
     vm_leases_dir_from_config,
 )
@@ -151,7 +152,8 @@ class ParallelsBackend:
     def health(self) -> dict[str, Any]:
         info = vm.vm_info(self.vm_name)
         host_gb = vm.host_total_ram_gb()
-        omlx = vm.omlx_loaded_memory(self.cfg["vm"].get("omlx_health_url", ""))
+        omlx_url = str(self.cfg["vm"].get("omlx_health_url", "") or "").strip()
+        omlx = vm.omlx_loaded_memory(omlx_url, str(self.cfg["vm"].get("omlx_key_file", "") or ""))
         mem_gb = (info["mem_mb"] or 0) / 1024.0
         fit_ok, fit_msg = (
             vm.check_memory_fit(
@@ -160,6 +162,7 @@ class ParallelsBackend:
                 omlx["memory_gb"] if omlx else 0.0,
                 float(self.cfg["vm"].get("host_reserve_gb", 16.0)),
                 omlx_known=omlx is not None,
+                omlx_configured=bool(omlx_url),
             )
             if host_gb > 0
             else (True, "unknown host RAM")
@@ -235,7 +238,7 @@ class ParallelsBackend:
                 exit_code=EXIT_UNAVAILABLE,
             )
 
-        guest_repo = str(self.cfg["vm"].get("host_repo_share", r"Z:\code\cad-daddy"))
+        guest_repo = guest_repo_share_from_config(self.cfg)
         guest_script = jobs.to_guest_path(script)
         guest_cwd = jobs.to_guest_path(cwd) if cwd else guest_repo
 

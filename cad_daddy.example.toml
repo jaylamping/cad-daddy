@@ -1,0 +1,35 @@
+# Example personal ~/.cad-daddy.toml configurations (copy the block that matches your setup).
+# Values here merge on top of <repo>/cad_daddy.toml; environment variables take highest precedence.
+
+# --- Example 1: macOS Apple Silicon + Parallels Windows VM + optional local LLM pool ---
+# [machine]
+# primary = "cad-vm"
+#
+# [vm]
+# name = "Windows 11"
+# hostname = "cad-vm"
+# host_reserve_gb = 16.0
+# omlx_health_url = "http://127.0.0.1:6002/health"
+# omlx_key_file = "~/.config/opencode/omlx.key"
+#
+# [vm.profiles.model]
+# mem_gb = 24
+# cpus = 12
+#
+# [vm.profiles.fea]
+# mem_gb = 48
+# cpus = 16
+
+# --- Example 2: Native Windows CAD workstation (no VM) ---
+# [machine]
+# primary = "cad-workstation"
+# min_free_gb = 8.0
+#
+# [backend]
+# default = "local"
+
+# --- Example 3: Remote frontend client talking to `cad serve` over Tailscale / HTTPS tunnel ---
+# [backend]
+# default = "http"
+# endpoint = "https://cad-host.your-tailnet.ts.net"
+# token_file = "~/.cad-daddy/api.token"
