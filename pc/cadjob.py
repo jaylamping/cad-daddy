@@ -55,7 +55,10 @@ def new_name(slug: str) -> str:
 
 def commit(folder: Path) -> str | None:
     try:
-        out = subprocess.run(["git", "-C", str(folder), "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
+        kwargs: dict[str, object] = {"capture_output": True, "text": True}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        out = subprocess.run(["git", "-C", str(folder), "rev-parse", "--short", "HEAD"], **kwargs)
         return out.stdout.strip() or None
     except OSError:
         return None

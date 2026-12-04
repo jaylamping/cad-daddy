@@ -269,3 +269,71 @@ def test_validate_script_cwd_win_allowlist_and_nonterminal_reconcile(tmp_path: P
     assert changed is False
     assert after["status"] == "succeeded"
     assert after["exit_code"] == 0
+
+
+def test_windows_python_helpers_and_parallels_pythonw_launch(tmp_path: Path, monkeypatch):
+    import subprocess
+    import job_runner
+
+    py_dir = tmp_path / "py"
+    py_dir.mkdir()
+    py_exe = py_dir / "python.exe"
+    pyw_exe = py_dir / "pythonw.exe"
+    py_exe.write_bytes(b"")
+    pyw_exe.write_bytes(b"")
+
+    assert job_runner._windows_python_for_detached(str(py_exe), _is_nt=True) == str(pyw_exe)
+    assert job_runner._windows_console_python(str(pyw_exe), _is_nt=True) == str(py_exe)
+    assert job_runner._windows_console_python(str(py_exe), _is_nt=True) == str(py_exe)
+
+    # ParallelsBackend.submit_job should prefer pythonw (reading runner_detach.pid) and fall back to cmd.exe.
+    logs_dir = tmp_path / "logs"
+    scratch_dir = tmp_path / "scratch"
+    leases_dir = tmp_path / "leases"
+    script = tmp_path / "demo.py"
+    script.write_text("print(1)\n", encoding="utf-8")
+    monkeypatch.setenv("CAD_LOGS_DIR", str(logs_dir))
+    monkeypatch.setenv("CAD_SCRATCH_DIR", str(scratch_dir))
+    monkeypatch.setenv("CAD_VM_LEASES_DIR", str(leases_dir))
+    monkeypatch.setenv("CAD_ALLOWED_SCRIPT_ROOTS", str(tmp_path))
+
+    lease = vm.acquire_lease(leases_dir, "test-pw", thread_id="t-pw", harness="t3-code", ttl_s=600)
+    cfg = config.load_config(include_user=False)
+    be = backends.ParallelsBackend(cfg)
+    calls: list[tuple[str, ...]] = []
+
+    def fake_prlctl(*args: str, check: bool = True, capture: bool = True):
+        calls.append(args)
+        if args[3] == "pythonw":
+            # Simulate pythonw runner writing runner_detach.pid
+            jdirs = sorted((logs_dir / "jobs").iterdir())
+            (jdirs[-1] / "runner_detach.pid").write_text("4242\n", encoding="utf-8")
+            return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(list(args), 0, stdout="9999\n", stderr="")
+
+    monkeypatch.setattr(vm, "vm_info", lambda name: {"state": "running", "name": name})
+    monkeypatch.setattr(vm, "_prlctl", fake_prlctl)
+    monkeypatch.setattr(jobs, "to_guest_path", lambda p, share_drive="Z:": r"Z:\mapped\\" + Path(p).name)
+
+    mf, created = be.submit_job(script=str(script), lease_id="test-pw", owner_token=lease["owner_token"])
+    assert created is True
+    assert len(calls) == 1
+    assert calls[0][3] == "pythonw"
+    assert mf["runner_pid"] == 4242
+
+    # Fallback to cmd.exe when pythonw returns non-zero
+    calls.clear()
+
+    def fake_prlctl_fallback(*args: str, check: bool = True, capture: bool = True):
+        calls.append(args)
+        if args[3] == "pythonw":
+            return subprocess.CompletedProcess(list(args), 1, stdout="", stderr="not found")
+        return subprocess.CompletedProcess(list(args), 0, stdout="5353\n", stderr="")
+
+    monkeypatch.setattr(vm, "_prlctl", fake_prlctl_fallback)
+    mf2, created2 = be.submit_job(script=str(script), lease_id="test-pw", owner_token=lease["owner_token"])
+    assert created2 is True
+    assert len(calls) == 2
+    assert calls[0][3] == "pythonw"
+    assert calls[1][3] == "cmd.exe"
+    assert mf2["runner_pid"] == 5353

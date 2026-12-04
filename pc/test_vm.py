@@ -223,6 +223,7 @@ def test_build_exec_command_never_uses_unsupported_cwd_flag():
 
     with_cwd = vm.build_exec_command("/usr/local/bin/prlctl", "Windows 11", ["python", "foo.py"], cwd=r"Z:\code\cad-daddy")
     assert "--cwd" not in with_cwd
+    assert "-WindowStyle" in with_cwd and "Hidden" in with_cwd
     assert "-EncodedCommand" in with_cwd
     decoded = base64.b64decode(with_cwd[-1]).decode("utf-16le")
     assert "Set-Location -ErrorAction Stop 'Z:\\code\\cad-daddy'" in decoded

@@ -167,7 +167,8 @@ class LocalBackend:
             "close_fds": True,
         }
         if os.name == "nt":
-            kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            kwargs["creationflags"] = no_win | subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             kwargs["start_new_session"] = True
 
@@ -375,9 +376,24 @@ class ParallelsBackend:
         guest_job_dir = jobs.to_guest_path(str(jobs.job_dir(self.logs_dir, job_id)), share_drive=self.share_drive)
         guest_runner = f"{guest_repo}\\pc\\job_runner.py"
 
-        # Spawn job_runner.py detached in the logged-in user session via cmd.exe (fast, no CLIXML, never Session 0).
-        cmd_line = f'python "{guest_runner}" --detach --job-dir "{guest_job_dir}" --logs-dir "{guest_logs_dir}"'
-        res = vm._prlctl("exec", self.vm_name, "--current-user", "cmd.exe", "/c", cmd_line, check=False)
+        # Spawn job_runner.py detached in the logged-in user session via pythonw (GUI subsystem: zero Windows Terminal
+        # popups, fast, no CLIXML, never Session 0), falling back to cmd.exe if pythonw is not on PATH.
+        res = vm._prlctl(
+            "exec",
+            self.vm_name,
+            "--current-user",
+            "pythonw",
+            guest_runner,
+            "--detach",
+            "--job-dir",
+            guest_job_dir,
+            "--logs-dir",
+            guest_logs_dir,
+            check=False,
+        )
+        if res.returncode != 0:
+            cmd_line = f'python "{guest_runner}" --detach --job-dir "{guest_job_dir}" --logs-dir "{guest_logs_dir}"'
+            res = vm._prlctl("exec", self.vm_name, "--current-user", "cmd.exe", "/c", cmd_line, check=False)
         if res.returncode != 0:
             try:
                 (jobs.job_dir(self.logs_dir, job_id) / ".lease_token").unlink(missing_ok=True)
@@ -387,9 +403,18 @@ class ParallelsBackend:
             jobs.update_job(self.logs_dir, job_id, status="failed", error=f"failed to launch guest runner: {err}")
             raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {err}", exit_code=EXIT_UNAVAILABLE)
 
-        pid_line = (res.stdout or "").strip().splitlines()
-        if pid_line and pid_line[-1].strip().isdigit():
-            manifest = jobs.update_job(self.logs_dir, job_id, runner_pid=int(pid_line[-1].strip()))
+        pid_txt = ""
+        pid_file = jobs.job_dir(self.logs_dir, job_id) / "runner_detach.pid"
+        if pid_file.is_file():
+            try:
+                pid_txt = pid_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                pid_txt = ""
+        if not pid_txt:
+            pid_line = (res.stdout or "").strip().splitlines()
+            pid_txt = pid_line[-1].strip() if pid_line else ""
+        if pid_txt.isdigit():
+            manifest = jobs.update_job(self.logs_dir, job_id, runner_pid=int(pid_txt))
         return manifest, True
 
     def get_job(self, job_id: str) -> dict[str, Any]:

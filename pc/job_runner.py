@@ -102,7 +102,14 @@ def _cleanup_orphaned_cad_after_force_kill(logs_dir: Path, job_id: str) -> None:
     if not sw_kill.is_file():
         return
     try:
-        res = subprocess.run([sys.executable, str(sw_kill), "--dead"], text=True, capture_output=True, timeout=30)
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        res = subprocess.run(
+            [_windows_console_python(sys.executable), str(sw_kill), "--dead"],
+            text=True,
+            capture_output=True,
+            timeout=30,
+            creationflags=no_win,
+        )
         append_event(
             logs_dir,
             "cad_cancel_cleanup",
@@ -242,7 +249,7 @@ def run_job(job_dir: Path, logs_dir: Path) -> int:
 
     args = [str(a) for a in (mf.get("args") or [])]
     cwd = str(mf.get("cwd") or "") or None
-    cmd = [sys.executable, "-u", script, *args]
+    cmd = [_windows_console_python(sys.executable), "-u", script, *args]
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
@@ -265,7 +272,8 @@ def run_job(job_dir: Path, logs_dir: Path) -> int:
 
     popen_kwargs: dict[str, object] = {"cwd": cwd, "env": env}
     if os.name == "nt":
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | no_win
     else:
         popen_kwargs["start_new_session"] = True
 
@@ -366,9 +374,40 @@ def run_job(job_dir: Path, logs_dir: Path) -> int:
     return 0 if status == "succeeded" else (exit_code or 1)
 
 
+def _windows_console_python(exe: str, *, _is_nt: bool | None = None) -> str:
+    """Resolve python.exe beside pythonw.exe on Windows so child scripts have standard stdio under CREATE_NO_WINDOW."""
+    if not (os.name == "nt" if _is_nt is None else _is_nt):
+        return exe
+    p = Path(exe)
+    if p.name.lower() == "pythonw.exe":
+        py = p.with_name("python.exe")
+        if py.is_file():
+            return str(py)
+    return exe
+
+
+def _windows_python_for_detached(exe: str, *, _is_nt: bool | None = None) -> str:
+    """Prefer pythonw.exe next to python.exe on Windows so detached runners never allocate a console window."""
+    if not (os.name == "nt" if _is_nt is None else _is_nt):
+        return exe
+    p = Path(exe)
+    if p.name.lower() == "python.exe":
+        pw = p.with_name("pythonw.exe")
+        if pw.is_file():
+            return str(pw)
+    return exe
+
+
 def spawn_detached(job_dir: Path, logs_dir: Path) -> int:
     """Spawn a fresh job_runner.py detached from the caller's stdio/console/process group and return its PID."""
-    cmd = [sys.executable, str(Path(__file__).resolve()), "--job-dir", str(job_dir), "--logs-dir", str(logs_dir)]
+    cmd = [
+        _windows_python_for_detached(sys.executable),
+        str(Path(__file__).resolve()),
+        "--job-dir",
+        str(job_dir),
+        "--logs-dir",
+        str(logs_dir),
+    ]
     boot_err = job_dir / "runner_boot.err"
     kwargs: dict[str, object] = {
         "stdin": subprocess.DEVNULL,
@@ -376,7 +415,8 @@ def spawn_detached(job_dir: Path, logs_dir: Path) -> int:
         "close_fds": True,
     }
     if os.name == "nt":
-        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        flags = no_win | subprocess.CREATE_NEW_PROCESS_GROUP
         breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
         with open(boot_err, "w", encoding="utf-8") as err_f:
             try:
@@ -399,7 +439,12 @@ def main(argv: list[str] | None = None) -> int:
     ldir = Path(args.logs_dir) if args.logs_dir else (jdir.parent.parent if jdir.parent.name == "jobs" else logs_dir_from_config())
     if args.detach:
         pid = spawn_detached(jdir, ldir)
-        print(pid, flush=True)
+        try:
+            (jdir / "runner_detach.pid").write_text(f"{pid}\n", encoding="utf-8")
+        except OSError:
+            pass
+        if sys.stdout is not None:
+            print(pid, flush=True)
         return 0
     return run_job(jdir, ldir)
 
