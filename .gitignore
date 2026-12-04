@@ -7,3 +7,9 @@ __pycache__/
 _wip/
 _sim/
 solidworks/runs.log
+.DS_Store
+.pytest_cache/
+.venv/
+*.egg-info/
+build/
+dist/

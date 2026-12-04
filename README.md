@@ -1,43 +1,54 @@
 # cad-daddy
 
-Everything a model needs to do scripted CAD work and get it right: helper code that refuses to carry on after a silent
-failure, a playbook of what was learned the hard way, and a benchmark with checkable answers that says how well a given
-model does with them. It starts with SolidWorks (modelling, export, static studies with contact) driven from python.
+Everything a model needs to do scripted SolidWorks work and get it right: fail-fast Python helpers that refuse to carry
+on after a silent failure, a local Parallels VM lifecycle helper (`joey-vm`), task-scoped Agent Skills, a playbook of
+hard-won CAD/FEA lessons, and a benchmark with checkable answers.
 
-It is written for any model, large or small, closed or open: the helpers are plain python, the playbook is plain
-markdown, and the benchmark grades results, not style.
+It is written for any model, large or small, cloud or local: the helpers are plain Python, the skills and playbook are
+plain Markdown, and the benchmark grades results, not style.
 
 ## Layout
 
-| Folder | What it holds |
+| Folder / File | What it holds |
 | --- | --- |
-| [solidworks/](solidworks/) | `swkit.py` (modelling), `swfea.py` (static studies), `sheet.py` (picture sheets and shape numbers), `sw_instance.py` (one instance per job, the idle keeper), `sw_kill.py` (end dead instances), `selftest.py` (194 checks against hand answers), [RULES.md](solidworks/RULES.md) |
-| [playbook/](playbook/README.md) | The pages a session reads before it works: session, COM, modelling, export, FEA, judgment, what finished means; and [EVAL.md](playbook/EVAL.md), what was measured |
-| [eval/](eval/) | Four task sets (routine, depth, design sense, stress) and every graded run, with its scripts, report and pictures |
-| [pc/](pc/) | `capped.py` (a python job under a hard memory cap), `claims.py` (who is using the shared machine), `user_idle.py` (is anyone at this PC), `keepawake.py` + `keepawake_mac.sh` (keep the Mac awake while SolidWorks works in a VM on it) |
+| [cad_daddy.toml](cad_daddy.toml) | Machine, `joey-vm` RAM/CPU profiles, lock/claims paths, printer limits, and material presets (`PETG`, `STEEL`, `BRASS`, `AL6061`, `PA_CF`) |
+| [solidworks/](solidworks/) | `swkit.py` (modelling), `swfea.py` (static + contact studies, `judge()`), `sheet.py` (8-view picture sheets, `inside()`, `loft_twist()`, `printability()`), `sw_instance.py` (per-job isolated instances + keeper), `sw_kill.py` (safe cleanup), `selftest.py` (194 checks against hand answers), [RULES.md](solidworks/RULES.md) |
+| [pc/](pc/) | `vm.py` (start/size/exec/stop Parallels `joey-vm` with host + oMLX RAM budget checks), `config.py` (TOML + env loader), `keepawake.py` + `keepawake_mac.sh` (keep Mac awake during VM solves), `capped.py` (memory-capped Python), `claims.py`, `sw_watch.py`, `run_metrics.py`, `metrics_table.py` |
+| [skills/](skills/) | Compact, task-scoped Agent Skills (`cad-vm`, `cad-model`, `cad-fea`, `cad-review`) for Claude Code, Codex, Antigravity, OpenCode, and Pi |
+| [playbook/](playbook/README.md) | Detailed reference pages (session, COM, modelling, export, FEA, judgment, done, workflow) and [EVAL.md](playbook/EVAL.md) |
+| [eval/](eval/) | Four task sets (routine, depth, design sense, stress) and graded multi-model runs |
 
-## Start here
+## Start here (`joey-vm` on macOS)
 
-1. Read [playbook/README.md](playbook/README.md) and the seven pages it lists.
-2. On a Windows machine with SolidWorks and Simulation: `python solidworks/selftest.py`. It must print PASS.
-3. To measure a model: [playbook/EVAL.md](playbook/EVAL.md#running-it-on-another-model).
+1. Check VM + host/oMLX RAM budget and acquire a **mandatory** VM lease (recording your thread/session ID so other agents know `joey-vm` is in use):
+   ```bash
+   python3 pc/vm.py status
+   python3 pc/vm.py start --profile model \
+     --lease my-session --thread-id <thread-id> --harness t3-code --task "selftest"
+   ```
+2. Run the SolidWorks self-test inside `joey-vm` (must print `PASS`; auto-refreshes your lease):
+   ```bash
+   python3 pc/vm.py selftest --lease my-session
+   python3 pc/vm.py lease release my-session
+   ```
+3. For agents: load the relevant skill under [skills/](skills/) (`cad-vm`, `cad-model`, `cad-fea`, `cad-review`) and
+   consult [playbook/README.md](playbook/README.md) for deep dives.
+4. To benchmark another model: [playbook/EVAL.md](playbook/EVAL.md#running-it-on-another-model).
 
-## What is still specific to where it was proven
+## Remote Windows fallback (`Joey-PC` / `holly-pc`)
 
-The content was proven in [jaylamping/roark](https://github.com/jaylamping/roark) on one workstation, and some of
-that still shows:
+When away from the MacBook, run directly on a Windows workstation with SolidWorks + Simulation installed:
 
-- Paths such as `J:\code\roark-wt\<session>` and the machine name holly-pc in [01-session.md](playbook/01-session.md):
-  read them as "your own worktree on the CAD machine".
-- [04-export.md](playbook/04-export.md) from "From scratch to the design of record" on describes roark's CAD folders
-  and its checking scripts (`tools/cad/...`), which did not move.
-- Memory limits (6 GB a job, 8 GB free before a launch, 200,000 nodes before the heavy-solve lock) are sized for a
-  32 GB machine shared by several sessions.
-- The material numbers are for printed PETG.
+```powershell
+pip install -e ".[windows]"
+python solidworks/selftest.py
+```
 
-The answers to the planted problems in the task sets are kept outside this repository so that a run cannot read them.
+Override machine-specific limits or paths via `~/.cad-daddy.toml` or environment variables (`CAD_DADDY_CONFIG`,
+`CAD_MIN_FREE_GB`, `CAD_HEAVY_NODES`, `CAD_MAX_NODES`, `FEA_SOLVE_LOCK`, `CAD_CLAIMS_DIR`).
 
-## Status
+## Notes
 
-Copied from roark at commit 21fea8d (2026-11-13). The self-test passed there at f03828d; it has not been run from
-this layout yet.
+- [playbook/04-export.md](playbook/04-export.md) still references downstream `roark` promotion checks (`tools/cad/...`)
+  for repos that use that layout.
+- The grading keys for task sets B–D are kept outside this repository so benchmark runs cannot read them.

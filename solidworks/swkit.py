@@ -1,7 +1,5 @@
 """Modelling helpers for scripted SolidWorks work: one job, one instance, every step checked.
 
-    import sys
-    sys.path.insert(0, r"J:\\code\\roark-wt\\<session>\\solidworks")
     from swkit import *
 
     with job() as j:                                   # own instance (RULES.md), closed on the way out
@@ -15,8 +13,7 @@
 How to use it, and why each helper is shaped the way it is: playbook/README.md. Everything here takes and returns
 millimetres and degrees in the model frame; SolidWorks itself works in metres and radians, and the helpers convert.
 
-The feature calls are the ones the left-arm build scripts proved on SolidWorks 2026 (cad/scripts/arm/swg.py and
-organic_master.py on branch left-arm-organic-r1). Windows only: needs pywin32, psutil and numpy.
+Proven on SolidWorks 2026 (joey-vm, Joey-PC, holly-pc). Windows only: needs pywin32, psutil and numpy.
 """
 import contextlib
 import math
@@ -30,15 +27,21 @@ import psutil
 import pythoncom
 from win32com.client import VARIANT
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_SW_DIR = Path(__file__).resolve().parent
+_PC_DIR = _SW_DIR.parent / 'pc'
+for _p in (str(_SW_DIR), str(_PC_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+from config import load_config as _load_config  # noqa: E402
 from sw_instance import STALL_S, launch, settle_welcome, stall_watch  # noqa: E402
 
+_CFG = _load_config()
 m = 1e-3
 NUL = VARIANT(pythoncom.VT_DISPATCH, None)       # "no object" for an optional COM argument; plain None is refused
 BASE = {'X': 'Right Plane', 'Y': 'Top Plane', 'Z': 'Front Plane'}       # the default plane normal to each model axis
 BLIND, THRU_ALL, UP_TO_NEXT, MID = 0, 1, 2, 6      # swEndConditions_e
 PART, ASSEMBLY = 1, 2                              # swDocumentTypes_e
-MIN_FREE_GB = 8.0                                  # holly-pc rule: leave this much free after a launch (cad-workstation.md)
+MIN_FREE_GB = float(_CFG['machine']['min_free_gb'])  # configurable via cad_daddy.toml / CAD_MIN_FREE_GB
 
 
 class Failed(RuntimeError):

@@ -329,6 +329,10 @@ def _zombie_error(pids):
     )
 
 
+_READY_AT = {}       # pid -> time.time() when launch() saw StartupProcessCompleted
+_WELCOME_CLOSED = set()  # pids whose startup Welcome screen has already been closed
+
+
 def close_welcome(pid):
     """Close this PID's startup Welcome dialog. Hidden, it still holds a STEP import: LoadFile4 loads the file and
     never returns (measured 2026-11-15). A new document dismisses it too; this needs none. Returns how many it closed.
@@ -342,23 +346,32 @@ def close_welcome(pid):
         return True
 
     win32gui.EnumWindows(find, None)
+    if hit:
+        _WELCOME_CLOSED.add(pid)
     return len(hit)
 
 
 def settle_welcome(pid, young_s=60, wait_s=15):
     """Close this PID's Welcome screen before work that it would hold, and return only once it is gone.
 
-    On joey-vm (2026-11-15) the Welcome screen came up a second or more after launch() had returned, in the same second
-    a first STEP import began: the import sat behind it, and closing it while the import ran brought "An unsupported
-    operation was attempted" and then a crash. So for an instance started under young_s seconds ago this waits up to
-    wait_s seconds from its start for the screen to show, closes it, and waits for it to go. An older instance gets
-    one look. Returns how many it closed.
+    On joey-vm (2026-11-15 and 2026-12-04) the Welcome screen came up a second or more after launch() had returned, in
+    the same second a first STEP import began: the import sat behind it, and closing it while the import ran brought
+    "An unsupported operation was attempted" and then a crash. Measuring wait_s from process create_time failed on cold
+    boots where launch() itself took 19 s (> wait_s), leaving 0 s of wait right after launch returned. We now measure
+    wait_s from when launch() finished (_READY_AT[pid]), or up to wait_s while the process is under young_s old, and
+    skip waiting once this PID's Welcome screen has already been closed. Returns how many it closed.
     """
-    try:
-        age = time.time() - psutil.Process(pid).create_time()
-    except psutil.Error:
-        age = young_s
-    deadline = time.time() + (max(0.0, wait_s - age) if age < young_s else 0.0)
+    now = time.time()
+    if pid in _WELCOME_CLOSED:
+        deadline = now
+    elif pid in _READY_AT:
+        deadline = now + max(0.0, wait_s - (now - _READY_AT[pid]))
+    else:
+        try:
+            age = now - psutil.Process(pid).create_time()
+        except psutil.Error:
+            age = young_s
+        deadline = now + (min(wait_s, max(0.0, young_s - age)) if age < young_s else 0.0)
     closed = 0
     while True:
         n = close_welcome(pid)
@@ -1279,6 +1292,8 @@ def _finish_launch(proc, timeout, visible, busy_wait=0):
     if got != pid:
         raise RuntimeError(f"attached to PID {got}, expected {pid}")
     sw.Visible = visible
+    _READY_AT[pid] = time.time()
+    _WELCOME_CLOSED.discard(pid)
     if not visible:
         sw.UserControl = False
         close_welcome(pid)

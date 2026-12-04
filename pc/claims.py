@@ -42,10 +42,9 @@ INSTANCES = "instances"
 
 
 def claims_dir() -> Path:
-    env = os.environ.get("ROARK_CLAIMS_DIR")
-    if env:
-        return Path(env)
-    return Path(r"C:\Temp\roark-claims") if os.name == "nt" else Path.home() / ".roark-claims"
+    from config import claims_dir_from_config
+
+    return claims_dir_from_config()
 
 
 def now() -> float:

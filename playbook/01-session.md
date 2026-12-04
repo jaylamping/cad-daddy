@@ -5,15 +5,29 @@ The rules themselves live in [RULES.md](../solidworks/RULES.md), [cad-workstatio
 
 ## Before the first script
 
-1. **Machine.** CAD runs on holly-pc ([cad.md section 9](https://github.com/jaylamping/roark/blob/main/conventions/cad.md#9-cad-workstation)). If `J:` is missing,
-   run `subst J: C:\joe`. Joey-PC is the fallback only.
-2. **Worktree.** Work in your own worktree, never in `J:\code\roark`:
+1. **Machine (`joey-vm` primary) & Mandatory VM Lease.** CAD runs locally on the MacBook inside the Parallels Windows
+   11 VM (`joey-vm`), managed from macOS with `pc/vm.py` (see [cad_daddy.toml](../cad_daddy.toml) for RAM/CPU profiles).
+   Remote Windows workstations (`Joey-PC`, `holly-pc`) are fallbacks when away from the MacBook.
+
+   **Maintaining a VM lease is mandatory, not optional.** Every model/agent interacting with `joey-vm` must acquire a
+   lease carrying its originating `--thread-id` (T3 Code thread ID or harness session ID) in the shared lease folder
+   (`~/.cad-daddy/vm-leases/` on macOS = `Z:\.cad-daddy\vm-leases\` inside `joey-vm`). `pc/vm.py exec` and
+   `pc/vm.py selftest` require `--lease <id>` (auto-refreshing the heartbeat), and `pc/vm.py stop` refuses while any
+   other active lease exists—printing each holder's `thread_id` and `harness` so you can directly confirm whether that
+   thread is still working before shutting down or resizing the VM.
 
    ```bash
-   git -C J:/code/roark fetch origin
-   GIT_LFS_SKIP_SMUDGE=1 git -C J:/code/roark worktree add J:/code/roark-wt/<session> -b <branch> origin/main
+   python3 pc/vm.py status                 # check VM state, host/oMLX RAM budget, and active leases
+   python3 pc/vm.py start --profile model \
+     --lease <id> --thread-id <t3-thread-id> --harness t3-code --task "<what>"
+   python3 pc/vm.py exec --lease <id> -- powershell.exe -NoProfile -Command "..."
+   python3 pc/vm.py lease release <id>     # or: python3 pc/vm.py stop --release-lease <id>
    ```
-
+   Ensure keep-awake is running so macOS does not throttle the VM when unattended:
+   `zsh pc/keepawake_mac.sh status` on macOS and `python pc/keepawake.py status` inside `joey-vm`.
+2. **Workspace / Worktree.** Keep each session in its own branch or worktree. Inside `joey-vm`, macOS home is mounted at
+   `\\Mac\Home` (e.g. `\\Mac\Home\code\cad-daddy`). On a remote shared workstation, create a session worktree rather
+   than working in the shared main checkout.
 3. **Look before you launch.**
 
    ```bash
@@ -25,20 +39,19 @@ The rules themselves live in [RULES.md](../solidworks/RULES.md), [cad-workstatio
    | --- | --- | --- |
    | nothing, or instances that answer | clear | go on |
    | `busy` | another session is meshing, solving or reading a result back; it does not answer meanwhile | go on: `launch()` starts beside it. Without the keeper the new instance can sit at the splash screen until the oldest instance answers, which `launch()` waits out ([RULES.md](../solidworks/RULES.md#launching-beside-a-busy-instance)). Never treat the other instance as hung |
-   | `HALF-CLOSED` | a dead instance that stalls every launch on the machine | stop. Report the PID and the `taskkill /PID <pid> /T /F` line for Joey. Do not launch |
+   | `HALF-CLOSED` | a dead instance that stalls every launch on the machine | stop. Run `python solidworks/sw_kill.py --dead` or report the PID. Do not launch |
 
-4. **Memory.** `job()` refuses to start under 8 GB free. Do not lower it. A dip under the floor is other jobs working, not a
-   reason to drop the task: `job(wait_s=1800)` waits for memory as it waits for a busy instance. Joey's rule for holly-pc (2026-11-11): each job
-   stays near 6 GB, three or four ordinary jobs and one or two heavy ones machine-wide.
+4. **Memory.** `job()` refuses to start under `machine.min_free_gb` (default 8 GB, configurable in `cad_daddy.toml` or
+   `CAD_MIN_FREE_GB`). A dip under the floor is other jobs working, not a reason to drop the task: `job(wait_s=1800)`
+   waits for memory as it waits for a busy instance. On macOS + `joey-vm`, remember the VM shares unified memory with
+   local oMLX models—`pc/vm.py status` reports both so you do not overcommit the host.
    A `STALE` claim of another session is not yours to clear: leave it, and mention it in your report.
-5. **Claim** your worktree, and add the PID once you have one:
-   `python pc/claims.py claim <session> --worktree J:/code/roark-wt/<session> --status "<what>"`.
+5. **Claim** your workspace when sharing a machine, and add the PID once you have one:
+   `python pc/claims.py claim <session> --worktree <path> --status "<what>"`.
 
 ## A job
 
 ```python
-import sys
-sys.path.insert(0, r"J:\code\roark-wt\<session>\solidworks")
 from swkit import *
 
 with job() as j:            # launches your own instance; closes it on the way out, also after an error

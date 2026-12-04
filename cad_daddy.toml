@@ -1,0 +1,92 @@
+# cad-daddy machine and workflow configuration.
+# Override path with CAD_DADDY_CONFIG, or place a personal copy at ~/.cad-daddy.toml.
+
+[machine]
+# Primary local Windows CAD workstation (Parallels VM on Mac).
+# Remote fallbacks (e.g. Joey-PC, holly-pc) can override via ~/.cad-daddy.toml or env vars.
+primary = "joey-vm"
+min_free_gb = 8.0
+heavy_nodes = 200000
+max_nodes = 450000
+# Windows lock and claims paths (env vars FEA_SOLVE_LOCK / CAD_CLAIMS_DIR / ROARK_CLAIMS_DIR win)
+heavy_solve_lock = 'C:\Temp\cad-daddy\fea_solve.lock'
+claims_dir_windows = 'C:\Temp\cad-daddy\claims'
+claims_dir_posix = "~/.cad-daddy-claims"
+
+[vm]
+# Parallels Desktop VM settings (used by pc/vm.py on macOS)
+name = "Windows 11"
+hostname = "joey-vm"
+host_repo_share = 'Z:\code\cad-daddy'
+# Shared lease folder (macOS ~/.cad-daddy/vm-leases <-> joey-vm Z:\.cad-daddy\vm-leases)
+leases_dir_posix = "~/.cad-daddy/vm-leases"
+leases_dir_windows = 'Z:\.cad-daddy\vm-leases'
+lease_ttl_s = 900
+# Minimum host RAM (GiB) to leave free on macOS when sizing/starting the VM
+host_reserve_gb = 16.0
+# Optional local oMLX health endpoint (reported in `pc/vm.py status` to avoid RAM crowding)
+omlx_health_url = "http://127.0.0.1:6002/health"
+
+[vm.profiles.slice]
+mem_gb = 16
+cpus = 8
+description = "Slicing, light STL checks, quick exports"
+
+[vm.profiles.model]
+mem_gb = 24
+cpus = 12
+description = "Part modelling, selftest, light static studies (<150k nodes)"
+
+[vm.profiles.fea]
+mem_gb = 48
+cpus = 16
+description = "Multi-body contact FEA and convergence sweeps (200k-450k nodes)"
+
+[vm.profiles.heavy]
+mem_gb = 60
+cpus = 16
+description = "Large FEA runs (unload extra local LLMs on host first)"
+
+[printer]
+bed_mm = 256.0
+overhang_deg = 45.0
+
+[materials.PETG]
+name = "PETG printed"
+EX = 1.9e9
+NUXY = 0.38
+DENS = 1190.0
+SIGYLD = 45.0e6
+SIGXT = 50.0e6
+
+[materials.STEEL]
+name = "Steel"
+EX = 2.1e11
+NUXY = 0.28
+DENS = 7850.0
+SIGYLD = 640.0e6
+SIGXT = 800.0e6
+
+[materials.BRASS]
+name = "Brass"
+EX = 1.0e11
+NUXY = 0.33
+DENS = 8500.0
+SIGYLD = 240.0e6
+SIGXT = 340.0e6
+
+[materials.AL6061]
+name = "Aluminum 6061-T6"
+EX = 6.89e10
+NUXY = 0.33
+DENS = 2700.0
+SIGYLD = 276.0e6
+SIGXT = 310.0e6
+
+[materials.PA_CF]
+name = "PA12-CF printed"
+EX = 6.5e9
+NUXY = 0.36
+DENS = 1150.0
+SIGYLD = 75.0e6
+SIGXT = 85.0e6

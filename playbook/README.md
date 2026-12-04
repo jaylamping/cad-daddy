@@ -7,11 +7,14 @@ with the helper code that makes the lessons hard to forget:
 
 | File | What it is |
 | --- | --- |
+| [cad_daddy.toml](../cad_daddy.toml) | Machine limits, `joey-vm` RAM/CPU profiles, printer limits, and material presets |
+| [vm.py](../pc/vm.py) | Start, RAM-size, exec into, and safely stop the local Parallels Windows VM (`joey-vm`) from macOS |
 | [swkit.py](../solidworks/swkit.py) | Modelling helpers: one instance per job, sketches in model coordinates, features that check their own result, face and edge picking by geometry, pinned exports |
-| [swfea.py](../solidworks/swfea.py) | Static studies: materials, fixtures, loads, contact sets, mesh, solve, nodal results, the checks on them |
+| [swfea.py](../solidworks/swfea.py) | Static studies: materials, fixtures, loads, contact sets, mesh, solve, nodal results, `judge()` |
 | [selftest.py](../solidworks/selftest.py) | Proves both against hand answers on this machine. Also the worked example: read it before writing a script |
-| [sheet.py](../solidworks/sheet.py) | Picture sheet of an STL from eight sides (`--together` draws several parts as one assembly), and numbers for how boxy it is. How a session sees its own part |
+| [sheet.py](../solidworks/sheet.py) | Picture sheet of an STL from eight sides (`--together` draws several parts as one assembly), `inside()`, `loft_twist()`, `printability()`, `mesh_diff()` |
 | [capped.py](../pc/capped.py) | Runs a python job under a hard memory cap |
+| [skills/](../skills/) | Task-scoped Agent Skills (`cad-vm`, `cad-model`, `cad-fea`, `cad-review`) distilling these pages for fast/local and frontier agents |
 
 ## Read in this order
 

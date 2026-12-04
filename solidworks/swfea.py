@@ -34,20 +34,29 @@ import win32process
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
-from swkit import NUL, Failed, L, call, dispatch_array, free_gb, log, solid_bodies
+import sys
 
-# Printed PETG as the arm studies use it: modulus and yield from the left-arm test coupons, and across layers half the
-# in-plane strength (cad/scripts/fea/p3_fea.py). Steel and brass for bolts and inserts in contact models.
-PETG = dict(name='PETG printed', EX=1.9e9, NUXY=0.38, DENS=1190.0, SIGYLD=45e6, SIGXT=50e6)
-STEEL = dict(name='Steel', EX=2.1e11, NUXY=0.28, DENS=7850.0, SIGYLD=640e6, SIGXT=800e6)
-BRASS = dict(name='Brass', EX=1.0e11, NUXY=0.33, DENS=8500.0, SIGYLD=240e6, SIGXT=340e6)
+_PC_DIR = Path(__file__).resolve().parents[1] / 'pc'
+if str(_PC_DIR) not in sys.path:
+    sys.path.insert(0, str(_PC_DIR))
+from config import heavy_lock_from_config as _heavy_lock, load_config as _load_config  # noqa: E402
+from swkit import NUL, Failed, L, call, dispatch_array, free_gb, log, solid_bodies  # noqa: E402
+
+_CFG = _load_config()
+_MATS = _CFG['materials']
+# Material presets (SI: Pa, kg/m3) loaded from cad_daddy.toml. Printed PETG uses LAYER_FACTOR = 0.5 across layers.
+PETG = dict(_MATS['PETG'])
+STEEL = dict(_MATS['STEEL'])
+BRASS = dict(_MATS['BRASS'])
+AL6061 = dict(_MATS['AL6061'])
+PA_CF = dict(_MATS['PA_CF'])
 LAYER_FACTOR = 0.5            # allowable across print layers, as a share of yield
 NO_PENETRATION, BONDED = 0, 1         # CreateContactSet types
 BEARING_X, BEARING_SINE, BEARING_PARABOLIC = 0, 0, 1      # ICWBearingLoad Direction and DistributionType (measured)
 SOLVER_DIRECT = 1            # swsSolverType_e: 0 automatic, 1 direct sparse, 2 FFEPlus (iterative), 7 Intel direct sparse
-MAX_NODES = 450_000           # above this a direct-sparse solve does not fit holly-pc's memory (05-fea.md, memory)
-HEAVY_NODES = 200_000         # above this a solve needs over about 6 GB: one at a time machine-wide (heavy_solve_lock)
-HEAVY_LOCK = Path(os.environ.get('FEA_SOLVE_LOCK', r'C:\joe\.fea_solve.lock'))
+MAX_NODES = int(_CFG['machine']['max_nodes'])             # configurable via cad_daddy.toml / CAD_MAX_NODES
+HEAVY_NODES = int(_CFG['machine']['heavy_nodes'])         # configurable via cad_daddy.toml / CAD_HEAVY_NODES
+HEAVY_LOCK = _heavy_lock(_CFG)
 
 
 def _arr(q, cols):
