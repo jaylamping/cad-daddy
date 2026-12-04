@@ -158,7 +158,8 @@ def test_stop_blocks_on_other_live_lease_and_names_thread_id(tmp_path: Path, mon
     d = tmp_path / "leases"
     vm.acquire_lease(d, "other-agent", thread_id="31a04fd4-ba62", harness="t3-code", task="meshing hub")
     monkeypatch.setenv("CAD_VM_LEASES_DIR", str(d))
-    cfg = vm.load_config()
+    monkeypatch.setenv("CAD_LOGS_DIR", str(tmp_path / "logs"))
+    cfg = vm.load_config(include_user=False)
     args = SimpleNamespace(release_lease="my-own", token=None, suspend=False, force=False)
     with pytest.raises(SystemExit) as exc:
         vm.cmd_stop(cfg, "Windows 11", args)
@@ -173,8 +174,9 @@ def test_stop_rejects_wrong_token_for_release_lease(tmp_path: Path, monkeypatch)
     d = tmp_path / "leases"
     vm.acquire_lease(d, "only-me", thread_id="t-self", harness="t3-code")
     monkeypatch.setenv("CAD_VM_LEASES_DIR", str(d))
+    monkeypatch.setenv("CAD_LOGS_DIR", str(tmp_path / "logs"))
     monkeypatch.delenv("CAD_VM_LEASE_TOKEN", raising=False)
-    cfg = vm.load_config()
+    cfg = vm.load_config(include_user=False)
     args = SimpleNamespace(release_lease="only-me", token="wrong", suspend=False, force=False)
     with pytest.raises(SystemExit, match="without its matching --token"):
         vm.cmd_stop(cfg, "Windows 11", args)
@@ -186,8 +188,9 @@ def test_stop_fails_closed_when_guest_probe_is_unknown_or_active(tmp_path: Path,
     d = tmp_path / "leases"
     lease = vm.acquire_lease(d, "only-me", thread_id="t-self", harness="t3-code")
     monkeypatch.setenv("CAD_VM_LEASES_DIR", str(d))
+    monkeypatch.setenv("CAD_LOGS_DIR", str(tmp_path / "logs"))
     monkeypatch.setattr(vm, "vm_info", lambda name: {"state": "running", "name": name})
-    cfg = vm.load_config()
+    cfg = vm.load_config(include_user=False)
     args = SimpleNamespace(release_lease="only-me", token=lease["owner_token"], suspend=False, force=False)
 
     monkeypatch.setattr(vm, "guest_solidworks_state", lambda name: ("unknown", "guest tools timed out"))
@@ -208,8 +211,9 @@ def test_stop_allows_own_lease_release_when_no_other_blockers(tmp_path: Path, mo
     d = tmp_path / "leases"
     lease = vm.acquire_lease(d, "only-me", thread_id="t-self", harness="t3-code")
     monkeypatch.setenv("CAD_VM_LEASES_DIR", str(d))
+    monkeypatch.setenv("CAD_LOGS_DIR", str(tmp_path / "logs"))
     monkeypatch.setattr(vm, "vm_info", lambda name: {"state": "stopped", "name": name})
-    cfg = vm.load_config()
+    cfg = vm.load_config(include_user=False)
     args = SimpleNamespace(release_lease="only-me", token=lease["owner_token"], suspend=False, force=False)
     assert vm.cmd_stop(cfg, "Windows 11", args) == 0
     assert vm.load_leases(d) == []
@@ -248,3 +252,39 @@ def test_start_refuses_running_vm_below_requested_profile_ram(tmp_path: Path, mo
     )
     with pytest.raises(SystemExit, match="already running at 16 GiB RAM, which is below requested 32 GiB"):
         vm.cmd_start(cfg, "Windows 11", args)
+
+
+def test_prlctl_retries_transient_exec_ipc_errors(monkeypatch):
+    import subprocess
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(vm, "_require_prlctl", lambda: "/usr/local/bin/prlctl")
+    monkeypatch.setattr(vm.time, "sleep", lambda s: sleeps.append(s))
+
+    # Retries both PrlJob_GetRetCode and PrlJob_GetResult on `prlctl exec` and succeeds on attempt 3
+    outcomes = [
+        subprocess.CompletedProcess(["prlctl"], 1, stdout="", stderr="PrlJob_GetRetCode: Invalid argument."),
+        subprocess.CompletedProcess(["prlctl"], 1, stdout="", stderr="PrlJob_GetResult: Invalid argument."),
+        subprocess.CompletedProcess(["prlctl"], 0, stdout="4242\n", stderr=""),
+    ]
+    calls = 0
+
+    def fake_run(cmd, **kwargs):
+        nonlocal calls
+        calls += 1
+        return outcomes.pop(0)
+
+    monkeypatch.setattr(vm.subprocess, "run", fake_run)
+    res = vm._prlctl("exec", "Windows 11", "--current-user", "cmd.exe", "/c", "echo ok", check=False)
+    assert res.returncode == 0
+    assert calls == 3
+    assert sleeps == [0.5, 1.0]
+
+    # Non-IPC failures (e.g., generic exit 2) are NOT retried
+    sleeps.clear()
+    calls = 0
+    outcomes = [subprocess.CompletedProcess(["prlctl"], 2, stdout="", stderr="prlctl exit 2")]
+    res2 = vm._prlctl("exec", "Windows 11", "--current-user", "cmd.exe", "/c", "bad", check=False)
+    assert res2.returncode == 2
+    assert calls == 1
+    assert sleeps == []

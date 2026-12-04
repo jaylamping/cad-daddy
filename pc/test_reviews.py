@@ -109,20 +109,26 @@ def test_review_list_claim_reply_propose_suggest_and_closed_guard(tmp_path: Path
         reviews.propose_fix(tmp_path, rel, "pin_closed", by="agent-1", note="nope")
 
 
-def test_review_rejects_traversal_symlinks_tombstones_claim_steal_and_lfs(tmp_path: Path):
-    with pytest.raises(ValueError, match="Invalid relative model path"):
-        reviews.resolve_model_rel(tmp_path, "../escape.stl")
-
-    # Symlinked .tandemcad/reviews must be rejected before any write
+def test_review_rejects_symlinked_reviews_dir(tmp_path: Path):
     ws_sym = tmp_path / "ws_sym"
     outside = tmp_path / "outside"
     (ws_sym / ".tandemcad").mkdir(parents=True)
     outside.mkdir()
     (ws_sym / "part.stl").write_bytes(b"solid p\nendsolid p\n")
-    (ws_sym / ".tandemcad" / "reviews").symlink_to(outside)
+    try:
+        (ws_sym / ".tandemcad" / "reviews").symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        if getattr(exc, "winerror", None) == 1314 or isinstance(exc, NotImplementedError):
+            pytest.skip(f"OS does not allow unprivileged symlinks: {exc}")
+        raise
     with pytest.raises(ValueError, match="symlink"):
         reviews.suggest_comment(ws_sym, "part.stl", part="p", p="0,0,0", text="x", agent="a")
     assert not (outside / "part.stl.json").exists()
+
+
+def test_review_rejects_traversal_symlinks_tombstones_claim_steal_and_lfs(tmp_path: Path):
+    with pytest.raises(ValueError, match="Invalid relative model path"):
+        reviews.resolve_model_rel(tmp_path, "../escape.stl")
 
     # Deleted tombstones cannot be listed or claimed; second agent cannot steal claim
     ws = tmp_path / "ws"

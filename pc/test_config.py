@@ -35,3 +35,12 @@ def test_claims_dir_env_precedence(tmp_path: Path):
     d2 = tmp_path / "c2"
     assert config.claims_dir_from_config(env={"ROARK_CLAIMS_DIR": str(d1)}) == d1
     assert config.claims_dir_from_config(env={"ROARK_CLAIMS_DIR": str(d1), "CAD_CLAIMS_DIR": str(d2)}) == d2
+
+
+def test_allowed_script_roots_never_implicitly_adds_filesystem_root(monkeypatch):
+    root = Path(Path.cwd().anchor).resolve()
+    monkeypatch.setattr(Path, "cwd", classmethod(lambda cls: root))
+    cfg = config.load_config(env={}, include_user=False)
+    roots = config.allowed_script_roots_from_config(cfg, env={})
+    assert config.REPO_ROOT.resolve() in roots
+    assert root not in roots

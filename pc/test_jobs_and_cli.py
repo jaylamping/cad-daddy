@@ -269,3 +269,97 @@ def test_validate_script_cwd_win_allowlist_and_nonterminal_reconcile(tmp_path: P
     assert changed is False
     assert after["status"] == "succeeded"
     assert after["exit_code"] == 0
+
+
+def test_parallels_propagates_allowed_roots_and_records_launch_failure_event(tmp_path: Path, monkeypatch):
+    import subprocess
+    import job_runner
+
+    logs_dir = tmp_path / "logs"
+    leases_dir = tmp_path / "leases"
+    sibling_repo = tmp_path / "roark-wt-left-arm"
+    script = sibling_repo / "cad" / "scripts" / "demo.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("print('sibling-ok')\n", encoding="utf-8")
+
+    monkeypatch.setenv("CAD_LOGS_DIR", str(logs_dir))
+    monkeypatch.setenv("CAD_SCRATCH_DIR", str(tmp_path / "scratch"))
+    monkeypatch.setenv("CAD_VM_LEASES_DIR", str(leases_dir))
+    monkeypatch.setenv("CAD_ALLOWED_SCRIPT_ROOTS", str(sibling_repo))
+
+    lease = vm.acquire_lease(leases_dir, "audit-test", thread_id="t-audit", harness="t3-code", ttl_s=600)
+    cfg = config.load_config(include_user=False)
+    be = backends.ParallelsBackend(cfg)
+
+    # Simulate host $HOME == tmp_path so to_guest_path translates sibling_repo -> Z:\roark-wt-left-arm
+    orig_to_guest = jobs.to_guest_path
+    monkeypatch.setattr(jobs, "to_guest_path", lambda p, **kw: orig_to_guest(p, host_home=tmp_path, **kw))
+    monkeypatch.setattr(vm, "vm_info", lambda name: {"state": "running", "name": name})
+
+    # 1. Launch failure marks finished_at, emits job_failed (stage=launch), and keeps request_id retryable
+    seen_cmds: list[tuple[str, ...]] = []
+
+    def fail_prlctl(*args: str, check: bool = True, capture: bool = True):
+        seen_cmds.append(args)
+        return subprocess.CompletedProcess(list(args), 1, stdout="", stderr="PrlJob_GetRetCode: Invalid argument.")
+
+    monkeypatch.setattr(vm, "_prlctl", fail_prlctl)
+    with pytest.raises(backends.BackendError) as exc:
+        be.submit_job(
+            script=str(script),
+            cwd=str(sibling_repo),
+            request_id="req-launch-retry",
+            lease_id="audit-test",
+            owner_token=lease["owner_token"],
+        )
+    assert exc.value.exit_code == backends.EXIT_UNAVAILABLE
+    assert len(seen_cmds) == 1
+    cmd_line = seen_cmds[0][-1]
+    assert '--allowed-root "Z:\\roark-wt-left-arm"' in cmd_line
+
+    failed_jobs = jobs.list_jobs(logs_dir, limit=5)
+    assert len(failed_jobs) == 1
+    assert failed_jobs[0]["status"] == "failed"
+    assert failed_jobs[0]["started_at"] is None
+    assert failed_jobs[0]["finished_at"] is not None
+    events = [json.loads(ln) for ln in jobs.events_file(logs_dir).read_text(encoding="utf-8").splitlines()]
+    launch_fails = [e for e in events if e["event"] == "job_failed" and e["job_id"] == failed_jobs[0]["job_id"]]
+    assert len(launch_fails) == 1
+    assert launch_fails[0]["stage"] == "launch"
+
+    # 2. Retrying the same request_id succeeds cleanly after a pre-start launch failure
+    monkeypatch.setattr(
+        vm,
+        "_prlctl",
+        lambda *args, **kw: subprocess.CompletedProcess(list(args), 0, stdout="7777\n", stderr=""),
+    )
+    mf2, created2 = be.submit_job(
+        script=str(script),
+        cwd=str(sibling_repo),
+        request_id="req-launch-retry",
+        lease_id="audit-test",
+        owner_token=lease["owner_token"],
+    )
+    assert created2 is True
+    assert mf2["job_id"] != failed_jobs[0]["job_id"]
+    assert mf2["runner_pid"] == 7777
+
+    # 3. job_runner.run_job honors explicit --allowed-root even when runner CWD is elsewhere, and rejects outside scripts
+    other_dir = tmp_path / "elsewhere"
+    other_dir.mkdir()
+    outside_script = tmp_path / "outside.py"
+    outside_script.write_text("print('nope')\n", encoding="utf-8")
+    monkeypatch.delenv("CAD_ALLOWED_SCRIPT_ROOTS", raising=False)
+    monkeypatch.chdir(other_dir)
+
+    mf_ok, _ = jobs.create_job(logs_dir, script=str(script), cwd=str(sibling_repo), backend="local")
+    rc_ok = job_runner.run_job(jobs.job_dir(logs_dir, mf_ok["job_id"]), logs_dir, allowed_roots=[sibling_repo])
+    assert rc_ok == 0
+    assert jobs.read_job(logs_dir, mf_ok["job_id"])["status"] == "succeeded"
+
+    mf_bad, _ = jobs.create_job(logs_dir, script=str(outside_script), cwd=str(sibling_repo), backend="local")
+    rc_bad = job_runner.run_job(jobs.job_dir(logs_dir, mf_bad["job_id"]), logs_dir, allowed_roots=[sibling_repo])
+    assert rc_bad == 2
+    bad_done = jobs.read_job(logs_dir, mf_bad["job_id"])
+    assert bad_done["status"] == "failed"
+    assert "outside allowed script roots" in bad_done["error"]

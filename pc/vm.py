@@ -626,9 +626,13 @@ def _require_prlctl() -> str:
     return exe
 
 
+_TRANSIENT_PRLCTL_EXEC_ERRORS = ("PrlJob_GetResult", "PrlJob_GetRetCode")
+
+
 def _prlctl(*args: str, check: bool = True, capture: bool = True) -> subprocess.CompletedProcess[str]:
     exe = _require_prlctl()
-    for attempt in range(2):
+    max_attempts = 3
+    for attempt in range(max_attempts):
         res = subprocess.run(
             [exe, *args],
             text=True,
@@ -638,9 +642,14 @@ def _prlctl(*args: str, check: bool = True, capture: bool = True) -> subprocess.
         if res.returncode == 0:
             return res
         combined = f"{res.stderr or ''}\n{res.stdout or ''}"
-        # Parallels Desktop occasionally returns a transient IPC error before launching the guest process.
-        if attempt == 0 and args and args[0] == "exec" and "PrlJob_GetResult" in combined:
-            time.sleep(0.5)
+        # Parallels Desktop occasionally returns a transient SDK IPC error before launching the guest process.
+        if (
+            attempt + 1 < max_attempts
+            and args
+            and args[0] == "exec"
+            and any(marker in combined for marker in _TRANSIENT_PRLCTL_EXEC_ERRORS)
+        ):
+            time.sleep(0.5 * (attempt + 1))
             continue
         if check:
             raise subprocess.CalledProcessError(res.returncode, [exe, *args], output=res.stdout, stderr=res.stderr)

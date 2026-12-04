@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,6 +44,40 @@ class BackendError(RuntimeError):
     def __init__(self, message: str, *, exit_code: int = EXIT_ERROR):
         super().__init__(message)
         self.exit_code = exit_code
+
+
+def _fail_unstarted_job(logs_dir: Path, manifest: dict[str, Any], error: str) -> None:
+    """Mark a queued job failed before runner start, recording finished_at and a job_failed event."""
+    now = time.time()
+    job_id = str(manifest["job_id"])
+    jobs.update_job(
+        logs_dir,
+        job_id,
+        status="failed",
+        heartbeat_at=round(now, 3),
+        finished_at=round(now, 3),
+        duration_s=0.0,
+        error=error,
+    )
+    jobs.append_event(
+        logs_dir,
+        "job_failed",
+        {
+            "job_id": job_id,
+            "status": "failed",
+            "exit_code": None,
+            "duration_s": 0.0,
+            "script": manifest.get("script", ""),
+            "lease_id": manifest.get("lease_id", ""),
+            "thread_id": manifest.get("thread_id", ""),
+            "harness": manifest.get("harness", ""),
+            "model": manifest.get("model", ""),
+            "stall_files": [],
+            "error": error,
+            "stage": "launch",
+        },
+        now=now,
+    )
 
 
 class _RejectRedirects(urllib.request.HTTPRedirectHandler):
@@ -160,6 +195,8 @@ class LocalBackend:
 
         runner = _PC_DIR / "job_runner.py"
         cmd = [sys.executable, str(runner), "--job-dir", str(jdir), "--logs-dir", str(self.logs_dir)]
+        for root in self.allowed_roots:
+            cmd.extend(["--allowed-root", str(root)])
         boot_err = jdir / "runner_boot.err"
         kwargs: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
@@ -176,7 +213,7 @@ class LocalBackend:
                 proc = subprocess.Popen(cmd, stderr=err_f, **kwargs)
         except Exception as exc:
             (jdir / ".lease_token").unlink(missing_ok=True)
-            jobs.update_job(self.logs_dir, job_id, status="failed", error=f"failed to spawn local runner: {exc}")
+            _fail_unstarted_job(self.logs_dir, manifest, f"failed to spawn local runner: {exc}")
             raise BackendError(f"Failed to launch detached runner: {exc}", exit_code=EXIT_ERROR) from None
         manifest = jobs.update_job(self.logs_dir, job_id, runner_pid=proc.pid)
         return manifest, True
@@ -222,6 +259,25 @@ class ParallelsBackend:
         self.leases_dir = vm_leases_dir_from_config(cfg)
         self.share_drive = str(cfg["vm"].get("share_drive") or "Z:")
         self.allowed_roots = allowed_script_roots_from_config(cfg)
+
+    def _guest_allowed_roots(self) -> list[str]:
+        """Translate host-validated allowed_script_roots into safe Windows guest paths for job_runner.py."""
+        drive_prefix = self.share_drive.rstrip("\\/").lower() + "\\"
+        roots: list[str] = []
+        for r in self.allowed_roots:
+            gr = jobs.to_guest_path(str(r), share_drive=self.share_drive)
+            if not gr or any(ch in gr for ch in ('"', "%", "\x00", "\n", "\r")):
+                continue
+            if not (gr.lower().startswith(drive_prefix) or gr.startswith("\\\\") or (len(gr) >= 3 and gr[1] == ":")):
+                continue
+            # Avoid trailing backslash before a closing quote in Windows MSVCRT argv parsing (e.g. "Z:\").
+            if gr.endswith("\\") and len(gr) == 3 and gr[1] == ":":
+                gr = gr + "."
+            else:
+                gr = gr.rstrip("\\")
+            if gr not in roots:
+                roots.append(gr)
+        return roots
 
     def health(self) -> dict[str, Any]:
         try:
@@ -356,16 +412,16 @@ class ParallelsBackend:
         drain = vm.read_drain_state(self.leases_dir)
         if drain is not None:
             err = f"VM is draining ({drain.get('reason') or 'shutdown in progress'}); refusing job launch"
-            jobs.update_job(self.logs_dir, job_id, status="failed", error=err)
+            _fail_unstarted_job(self.logs_dir, manifest, err)
             raise BackendError(err, exit_code=EXIT_BUSY)
         try:
             info = vm.vm_info(self.vm_name)
         except SystemExit as exc:
-            jobs.update_job(self.logs_dir, job_id, status="failed", error=str(exc))
+            _fail_unstarted_job(self.logs_dir, manifest, str(exc))
             raise BackendError(str(exc), exit_code=EXIT_UNAVAILABLE) from None
         if info["state"] != "running":
             err = f"VM {self.vm_name} is {info['state']}. Start it first: cad vm start --profile model --lease ..."
-            jobs.update_job(self.logs_dir, job_id, status="failed", error=err)
+            _fail_unstarted_job(self.logs_dir, manifest, err)
             raise BackendError(err, exit_code=EXIT_UNAVAILABLE)
 
         if resolved_tok:
@@ -374,9 +430,11 @@ class ParallelsBackend:
         guest_logs_dir = jobs.to_guest_path(str(self.logs_dir), share_drive=self.share_drive)
         guest_job_dir = jobs.to_guest_path(str(jobs.job_dir(self.logs_dir, job_id)), share_drive=self.share_drive)
         guest_runner = f"{guest_repo}\\pc\\job_runner.py"
+        guest_roots = self._guest_allowed_roots()
+        root_flags = "".join(f' --allowed-root "{gr}"' for gr in guest_roots)
 
         # Spawn job_runner.py detached in the logged-in user session via cmd.exe (fast, no CLIXML, never Session 0).
-        cmd_line = f'python "{guest_runner}" --detach --job-dir "{guest_job_dir}" --logs-dir "{guest_logs_dir}"'
+        cmd_line = f'python "{guest_runner}" --detach --job-dir "{guest_job_dir}" --logs-dir "{guest_logs_dir}"{root_flags}'
         res = vm._prlctl("exec", self.vm_name, "--current-user", "cmd.exe", "/c", cmd_line, check=False)
         if res.returncode != 0:
             try:
@@ -384,7 +442,7 @@ class ParallelsBackend:
             except OSError:
                 pass
             err = (res.stderr or res.stdout or f"prlctl exit {res.returncode}").strip()
-            jobs.update_job(self.logs_dir, job_id, status="failed", error=f"failed to launch guest runner: {err}")
+            _fail_unstarted_job(self.logs_dir, manifest, f"failed to launch guest runner: {err}")
             raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {err}", exit_code=EXIT_UNAVAILABLE)
 
         pid_line = (res.stdout or "").strip().splitlines()

@@ -220,7 +220,8 @@ def allowed_script_roots_from_config(cfg: dict[str, Any] | None = None, *, env: 
     roots = [REPO_ROOT.resolve()]
     try:
         cwd = Path.cwd().resolve()
-        if cwd not in roots:
+        # Never implicitly allow an entire filesystem/drive root (e.g. C:\ under prlctl exec or /).
+        if cwd.parent != cwd and cwd not in roots:
             roots.append(cwd)
     except OSError:
         pass
