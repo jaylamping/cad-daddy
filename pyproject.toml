@@ -34,6 +34,9 @@ py-modules = []
 [tool.setuptools.packages.find]
 include = ["solidworks*", "pc*"]
 
+[tool.setuptools.package-data]
+"*" = ["*.toml", "*.md"]
+
 [tool.pytest.ini_options]
 pythonpath = ["pc", "solidworks"]
 testpaths = ["pc", "solidworks"]

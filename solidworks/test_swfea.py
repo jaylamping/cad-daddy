@@ -51,11 +51,17 @@ def test_judge_rejects_missing_required_or_invalid_need():
     with pytest.raises(Failed, match="need dict must have the same keys"):
         swfea.judge(series, limits, need={"bulk_vm": 2.0, "extra": 3.0})
 
-    with pytest.raises(Failed, match="need must be over zero"):
+    with pytest.raises(Failed, match="need must be finite and over zero"):
         swfea.judge(series, limits, need=0.0)
 
-    with pytest.raises(Failed, match="need must be over zero"):
+    with pytest.raises(Failed, match="need must be finite"):
         swfea.judge(series, limits, need={"bulk_vm": float("nan")})
+
+    with pytest.raises(Failed, match="finite limit"):
+        swfea.judge(series, {"bulk_vm": float("inf")}, need=2.0)
+
+    with pytest.raises(Failed, match="finite value"):
+        swfea.judge({"bulk_vm": [10.0, float("inf"), 10.1]}, limits, need=2.0)
 
 
 def test_heavy_solve_lock_unifies_with_big_solve_and_preserves_other_owner(tmp_path: Path):

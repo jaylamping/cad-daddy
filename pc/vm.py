@@ -26,7 +26,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
+import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -45,7 +48,7 @@ from typing import Any
 _PC_DIR = Path(__file__).resolve().parent
 if str(_PC_DIR) not in sys.path:
     sys.path.insert(0, str(_PC_DIR))
-from config import guest_repo_share_from_config, load_config, vm_leases_dir_from_config  # noqa: E402
+from config import guest_repo_share_from_config, load_config, logs_dir_from_config, vm_leases_dir_from_config  # noqa: E402
 
 LEASE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 MUTEX_NAME = ".leases.mutex"
@@ -53,6 +56,31 @@ DRAIN_NAME = ".draining.json"
 HISTORY_NAME = "lease-history.jsonl"
 MUTEX_WAIT_S = 5.0
 MUTEX_STALE_S = 30.0
+MAX_LEASE_TTL_S = 86400.0  # 24 h hard cap to prevent permanent leases
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _verify_lease_token(lease: dict[str, Any], provided_token: str | None) -> bool:
+    if not provided_token:
+        return False
+    stored_hash = lease.get("owner_token_sha256")
+    if isinstance(stored_hash, str) and stored_hash:
+        return hmac.compare_digest(_token_hash(provided_token), stored_hash)
+    # Backward compatibility for pre-hardening lease files storing plaintext owner_token
+    legacy = lease.get("owner_token")
+    if isinstance(legacy, str) and legacy:
+        return hmac.compare_digest(provided_token, legacy)
+    return False
+
+
+def _validate_ttl(ttl_s: float) -> float:
+    val = float(ttl_s)
+    if not math.isfinite(val) or val <= 0 or val > MAX_LEASE_TTL_S:
+        raise SystemExit(f"--ttl-s must be finite and between 1 and {int(MAX_LEASE_TTL_S)} seconds, got {ttl_s!r}")
+    return val
 
 
 # ---- VM lease registry (serialized, tokenized, shared macOS <-> joey-vm) --------------------------------
@@ -174,27 +202,38 @@ def read_drain_state(leases_dir: Path) -> dict[str, Any] | None:
         return {"broken": True, "file": str(p)}
 
 
-def _set_drain(leases_dir: Path, reason: str, *, now: float | None = None) -> dict[str, Any]:
+def _set_drain(leases_dir: Path, reason: str, *, now: float | None = None, force: bool = False) -> dict[str, Any]:
+    existing = read_drain_state(leases_dir)
+    if existing is not None and not force:
+        raise SystemExit(
+            f"Refusing to enter drain: VM is already draining ({existing.get('reason', 'stop')} by pid={existing.get('pid')})."
+        )
     data = {
         "draining": True,
+        "drain_token": secrets.token_hex(12),
         "host": _current_host_tag(),
         "pid": os.getpid(),
         "started_at": time.time() if now is None else now,
         "reason": reason,
     }
     p = _drain_file(leases_dir)
-    tmp = leases_dir / f".draining.{os.getpid()}.tmp"
+    tmp = leases_dir / f".draining.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, p)
-    _append_history(leases_dir, "drain_start", data, now=now)
+    _append_history(leases_dir, "drain_start", {k: v for k, v in data.items() if k != "drain_token"}, now=now)
     return data
 
 
-def _clear_drain(leases_dir: Path, *, now: float | None = None) -> None:
+def _clear_drain(leases_dir: Path, *, drain_token: str | None = None, now: float | None = None) -> None:
     p = _drain_file(leases_dir)
-    if p.exists():
-        p.unlink(missing_ok=True)
-        _append_history(leases_dir, "drain_end", {"pid": os.getpid()}, now=now)
+    if not p.exists():
+        return
+    if drain_token is not None:
+        cur = read_drain_state(leases_dir)
+        if cur and cur.get("drain_token") and cur.get("drain_token") != drain_token:
+            return
+    p.unlink(missing_ok=True)
+    _append_history(leases_dir, "drain_end", {"pid": os.getpid()}, now=now)
 
 
 def lease_status_info(
@@ -269,9 +308,8 @@ def acquire_lease(
 ) -> dict[str, Any]:
     _validate_lease_id(lease_id)
     if not thread_id or not thread_id.strip():
-        raise SystemExit("--thread-id is required when acquiring a VM lease (e.g. your T3 thread ID or session ID).")
-    if ttl_s <= 0:
-        raise SystemExit(f"--ttl-s must be positive, got {ttl_s!r}")
+        raise SystemExit("--thread-id is required when acquiring a VM lease (e.g. your thread or session ID).")
+    ttl_val = _validate_ttl(ttl_s)
 
     with _lease_mutex(leases_dir):
         drain = read_drain_state(leases_dir)
@@ -283,26 +321,28 @@ def acquire_lease(
         existing = _read_single_lease(leases_dir, lease_id)
         gen = 1
         token = secrets.token_hex(16)
+        same_owner = False
         if existing is not None:
             state, reason = lease_status_info(existing, now=t, this_host=this_host, pid_check=pid_check)
             if state == "broken":
                 raise SystemExit(f"Lease file {existing['file']} is unreadable; inspect or prune before acquiring.")
             if state == "active":
-                if not owner_token or existing.get("owner_token") != owner_token:
+                if not _verify_lease_token(existing, owner_token):
                     raise SystemExit(
                         f"Refusing to overwrite active VM lease {lease_id!r}: held by "
                         f"{existing.get('harness')} thread={existing.get('thread_id')} ({reason}). "
                         "Use a distinct lease ID or pass the holder's --token to refresh."
                     )
                 gen = int(existing.get("generation", 1))
-                token = owner_token
+                token = str(owner_token)
+                same_owner = True
             else:
                 gen = int(existing.get("generation", 1)) + 1
 
-        data: dict[str, Any] = {
+        stored: dict[str, Any] = {
             "lease_id": lease_id,
             "generation": gen,
-            "owner_token": token,
+            "owner_token_sha256": _token_hash(token),
             "harness": harness.strip() or "unknown",
             "thread_id": thread_id.strip(),
             "model": model.strip(),
@@ -310,13 +350,13 @@ def acquire_lease(
             "pid": pid,
             "profile": profile.strip(),
             "task": task.strip(),
-            "started_at": existing["started_at"] if (existing and owner_token and existing.get("owner_token") == owner_token) else t,
+            "started_at": existing["started_at"] if (existing and same_owner) else t,
             "heartbeat_at": t,
-            "ttl_s": float(ttl_s),
+            "ttl_s": ttl_val,
         }
-        _write_lease_atomic(leases_dir, data)
-        _append_history(leases_dir, "acquire", data, now=t)
-        return data
+        _write_lease_atomic(leases_dir, stored)
+        _append_history(leases_dir, "acquire", stored, now=t)
+        return {**stored, "owner_token": token}
 
 
 def beat_lease(
@@ -327,6 +367,7 @@ def beat_lease(
     expected_generation: int | None = None,
     task: str | None = None,
     ttl_s: float | None = None,
+    allow_during_drain: bool = False,
     now: float | None = None,
     this_host: str | None = None,
     pid_check=_pid_alive_on_this_host,
@@ -335,17 +376,23 @@ def beat_lease(
     if not owner_token:
         raise SystemExit("--token (or CAD_VM_LEASE_TOKEN) is required to beat a VM lease.")
     with _lease_mutex(leases_dir):
+        if not allow_during_drain:
+            drain = read_drain_state(leases_dir)
+            if drain is not None:
+                raise SystemExit(
+                    f"Refusing to admit/beat VM lease {lease_id!r}: VM is currently draining for shutdown ({drain.get('reason', 'stop')})."
+                )
         existing = _read_single_lease(leases_dir, lease_id)
         if existing is None:
             raise SystemExit(
                 f"No VM lease {lease_id!r} in {leases_dir}. Acquire one first:\n"
-                f"  python3 pc/vm.py lease acquire {lease_id} --thread-id <your-thread-id> --harness <harness> --task \"...\""
+                f"  cad vm lease acquire {lease_id} --thread-id <your-thread-id> --harness <harness> --task \"...\""
             )
         t = time.time() if now is None else now
         state, reason = lease_status_info(existing, now=t, this_host=this_host, pid_check=pid_check)
         if state == "broken":
             raise SystemExit(f"Lease file {existing['file']} is unreadable; re-acquire or prune it.")
-        if existing.get("owner_token") != owner_token:
+        if not _verify_lease_token(existing, owner_token):
             raise SystemExit(
                 f"Refusing to beat VM lease {lease_id!r}: owner token mismatch "
                 f"(current holder: {existing.get('harness')} thread={existing.get('thread_id')} gen={existing.get('generation')})."
@@ -363,9 +410,7 @@ def beat_lease(
         if task is not None:
             existing["task"] = task.strip()
         if ttl_s is not None:
-            if ttl_s <= 0:
-                raise SystemExit(f"--ttl-s must be positive, got {ttl_s!r}")
-            existing["ttl_s"] = float(ttl_s)
+            existing["ttl_s"] = _validate_ttl(ttl_s)
         _write_lease_atomic(leases_dir, existing)
         _append_history(leases_dir, "beat", existing, now=t)
         return existing
@@ -385,7 +430,7 @@ def release_lease(
         if existing is None:
             return False
         if not force:
-            if not owner_token or existing.get("owner_token") != owner_token:
+            if not _verify_lease_token(existing, owner_token):
                 raise SystemExit(
                     f"Refusing to release VM lease {lease_id!r}: owner token mismatch "
                     "(pass matching --token / CAD_VM_LEASE_TOKEN, or --force)."
@@ -427,7 +472,7 @@ def active_blocking_leases(
     blockers: list[tuple[dict[str, Any], str]] = []
     for lease in load_leases(leases_dir):
         if ignore_lease_id and lease.get("lease_id") == ignore_lease_id:
-            if ignore_owner_token and lease.get("owner_token") == ignore_owner_token:
+            if _verify_lease_token(lease, ignore_owner_token):
                 continue
         state, reason = lease_status_info(lease, now=now, this_host=this_host, pid_check=pid_check)
         if state in ("active", "broken"):
@@ -583,16 +628,31 @@ def _require_prlctl() -> str:
 
 def _prlctl(*args: str, check: bool = True, capture: bool = True) -> subprocess.CompletedProcess[str]:
     exe = _require_prlctl()
-    return subprocess.run(
-        [exe, *args],
-        text=True,
-        capture_output=capture,
-        check=check,
-    )
+    for attempt in range(2):
+        res = subprocess.run(
+            [exe, *args],
+            text=True,
+            capture_output=capture,
+            check=False,
+        )
+        if res.returncode == 0:
+            return res
+        combined = f"{res.stderr or ''}\n{res.stdout or ''}"
+        # Parallels Desktop occasionally returns a transient IPC error before launching the guest process.
+        if attempt == 0 and args and args[0] == "exec" and "PrlJob_GetResult" in combined:
+            time.sleep(0.5)
+            continue
+        if check:
+            raise subprocess.CalledProcessError(res.returncode, [exe, *args], output=res.stdout, stderr=res.stderr)
+        return res
+    return res
 
 
 def vm_info(vm_name: str) -> dict[str, Any]:
-    res = _prlctl("list", "-i", vm_name)
+    res = _prlctl("list", "-i", vm_name, check=False)
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or f"prlctl exit {res.returncode}").strip()
+        raise SystemExit(f"Could not inspect Parallels VM {vm_name!r}: {err}")
     return parse_vm_info(res.stdout)
 
 
@@ -642,10 +702,11 @@ def build_exec_command(exe: str, vm_name: str, cmd: list[str], cwd: str | None =
     if len(cmd) >= 3 and cmd[0].lower() in ("powershell", "powershell.exe") and "-command" in [c.lower() for c in cmd]:
         idx = [c.lower() for c in cmd].index("-command")
         if idx + 1 < len(cmd):
-            script = f"Set-Location '{safe_cwd}'; {cmd[idx + 1]}"
+            trailing = " ".join(cmd[idx + 1 :])
+            script = f"Set-Location -ErrorAction Stop '{safe_cwd}'; {trailing}"
             return base + _ps_encoded(script)
     quoted = " ".join("'" + a.replace("'", "''") + "'" for a in cmd)
-    script = f"Set-Location '{safe_cwd}'; & {quoted}; exit $LASTEXITCODE"
+    script = f"Set-Location -ErrorAction Stop '{safe_cwd}'; & {quoted}; exit $LASTEXITCODE"
     return base + _ps_encoded(script)
 
 
@@ -867,18 +928,40 @@ def cmd_exec(cfg: dict[str, Any], vm_name: str, args: argparse.Namespace) -> int
     return int(res.returncode)
 
 
+def _active_detached_jobs(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    logs_dir = logs_dir_from_config(cfg)
+    jroot = logs_dir / "jobs"
+    if not jroot.is_dir():
+        return []
+    now = time.time()
+    active: list[dict[str, Any]] = []
+    for d in jroot.iterdir():
+        mf = d / "manifest.json"
+        if not mf.is_file():
+            continue
+        try:
+            data = json.loads(mf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if data.get("status") in ("queued", "running"):
+            hb = float(data.get("heartbeat_at") or data.get("created_at") or 0.0)
+            if now - hb < 600.0:
+                active.append(data)
+    return active
+
+
 def cmd_stop(cfg: dict[str, Any], vm_name: str, args: argparse.Namespace) -> int:
     leases_dir = vm_leases_dir_from_config(cfg)
     rel_id = args.release_lease
     rel_tok = args.token or os.environ.get("CAD_VM_LEASE_TOKEN", "")
-    entered_drain = False
+    drain_token: str | None = None
 
-    # Phase 1: Atomically verify ownership, check blocking leases, and enter draining state.
+    # Phase 1: Atomically verify ownership, check blocking leases + running jobs, and enter draining state.
     with _lease_mutex(leases_dir):
         if not args.force:
             if rel_id:
                 own = _read_single_lease(leases_dir, rel_id)
-                if own is not None and (not rel_tok or own.get("owner_token") != rel_tok):
+                if own is not None and not _verify_lease_token(own, rel_tok):
                     raise SystemExit(
                         f"Refusing to exempt/release VM lease {rel_id!r} without its matching --token."
                     )
@@ -892,11 +975,18 @@ def cmd_stop(cfg: dict[str, Any], vm_name: str, args: argparse.Namespace) -> int
                     f"Refusing to stop {vm_name}: {len(blockers)} active VM lease(s) still held:",
                     *[format_lease_line(lease, "broken" if lease.get("broken") else "active", reason)
                       for lease, reason in blockers],
-                    "Verify each holder's thread_id (e.g. via t3_thread_read) before waiting or passing --force.",
+                    "Verify each holder's thread_id before waiting or passing --force.",
                 ]
                 raise SystemExit("\n".join(lines))
-        _set_drain(leases_dir, reason="suspend" if args.suspend else "stop")
-        entered_drain = True
+            running_jobs = _active_detached_jobs(cfg)
+            if running_jobs:
+                ids = ", ".join(str(j.get("job_id")) for j in running_jobs[:5])
+                raise SystemExit(
+                    f"Refusing to stop {vm_name}: {len(running_jobs)} active detached job(s) running ({ids}). "
+                    "Wait or cancel them first, or pass --force."
+                )
+        drain_rec = _set_drain(leases_dir, reason="suspend" if args.suspend else "stop", force=args.force)
+        drain_token = str(drain_rec.get("drain_token") or "")
 
     try:
         info = vm_info(vm_name)
@@ -925,9 +1015,9 @@ def cmd_stop(cfg: dict[str, Any], vm_name: str, args: argparse.Namespace) -> int
         print(f"{vm_name} {action} complete.")
         return 0
     finally:
-        if entered_drain:
+        if drain_token is not None:
             with _lease_mutex(leases_dir):
-                _clear_drain(leases_dir)
+                _clear_drain(leases_dir, drain_token=drain_token)
 
 
 def cmd_selftest(cfg: dict[str, Any], vm_name: str, args: argparse.Namespace) -> int:

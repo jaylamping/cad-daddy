@@ -1470,12 +1470,23 @@ def end_session(state_file, busy_wait=30):
         os.remove(state)
 
 
+def _active_solver_pids():
+    """PIDs of any running Simulation solver (cwanalysisproc.exe / star.exe) on this machine."""
+    hits = []
+    for p in psutil.process_iter(["pid", "name"]):
+        try:
+            if (p.info.get("name") or "").lower() in SOLVERS:
+                hits.append(f"{p.info['name']}:{p.info['pid']}")
+        except psutil.Error:
+            continue
+    return hits
+
+
 def _solve_lock_holder(path):
     """The lock file's text if its holder may still be running, else None. Lines: owner, pid, process start time, taken at.
 
-    A lock is only ever taken over on proof that its holder has gone, because a session may have written the file
-    by hand in another layout: big_solve's own layout with a dead or reused pid, or any text whose every number is
-    not a running pid. An empty file is a holder between creating and writing it, unless it is a minute old.
+    A lock is only ever taken over on proof that its holder has gone AND no Simulation solver is still running
+    (guards against a killed Python client leaving cwanalysisproc.exe/star.exe active behind a dead PID).
     """
     try:
         with open(path) as f:
@@ -1490,8 +1501,14 @@ def _solve_lock_holder(path):
         if not text.strip():
             return None if age > 60 else "(being written)"
         pids = [int(n) for n in re.findall(r"\d+", text) if len(n) < 10]
-        return text if not pids or any(_started(p) is not None for p in pids) else None
-    return text if _started(pid) == born else None
+        if not pids or any(_started(p) is not None for p in pids):
+            return text
+        solvers = _active_solver_pids()
+        return f"{text.strip()} (orphaned solver still active: {', '.join(solvers)})" if solvers else None
+    if _started(pid) == born:
+        return text
+    solvers = _active_solver_pids()
+    return f"{text.strip()} (orphaned solver still active: {', '.join(solvers)})" if solvers else None
 
 
 class big_solve:  # noqa: N801 - reads as a verb at the call site: `with big_solve("shoulder"):`

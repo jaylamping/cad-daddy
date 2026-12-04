@@ -1,12 +1,13 @@
-"""Shared detached job manifest store, idempotent request index, and append-only events.jsonl sink.
+"""Shared detached job manifest store, scoped idempotent request index, and append-only events.jsonl sink.
 
-Files live under ~/.cad-daddy/logs (macOS) <-> Z:\\.cad-daddy\\logs (joey-vm) so macOS tools and
-daily log audits can inspect job outcomes, stderr, stalls, and telemetry without waking joey-vm.
-Stdlib only; safe on both macOS and Windows.
+Files live under ~/.cad-daddy/logs (macOS) <-> Z:\\.cad-daddy\\logs (Windows VM) so host tools and
+daily log audits can inspect job outcomes, stderr, stalls, and telemetry without waking the VM.
+Stdlib only; safe on both macOS/Linux and Windows.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -26,9 +27,14 @@ if str(_PC_DIR) not in sys.path:
 from config import git_sha  # noqa: E402
 
 SCHEMA_VERSION = 1
-TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled"})
+TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled", "lost"})
 VALID_JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 MUTEX_STALE_S = 30.0
+MAX_LOG_READ_BYTES = 256 * 1024  # 256 KiB per stream tail read
+
+
+class RequestConflictError(ValueError):
+    """Raised when an existing request_id is reused with a different owner or payload."""
 
 
 def _iso_utc(ts: float) -> str:
@@ -39,6 +45,33 @@ def validate_job_id(job_id: str) -> str:
     if not VALID_JOB_ID.fullmatch(job_id):
         raise ValueError(f"Invalid job_id {job_id!r}: must match {VALID_JOB_ID.pattern}")
     return job_id
+
+
+def validate_script_path(script: str, *, allowed_roots: list[Path] | None = None) -> str:
+    """Reject Python interpreter flags (-c/-m), non-.py scripts, and scripts outside allowed_roots."""
+    raw = (script or "").strip()
+    if not raw:
+        raise ValueError("Script path must be non-empty.")
+    if raw.startswith("-"):
+        raise ValueError(f"Refusing script {raw!r}: interpreter options (leading '-') are not allowed.")
+    if "\x00" in raw or "\n" in raw or "\r" in raw:
+        raise ValueError(f"Refusing script {raw!r}: contains invalid control characters.")
+    if not raw.lower().endswith(".py"):
+        raise ValueError(f"Refusing script {raw!r}: only .py script paths are allowed.")
+    is_win_path = bool(re.match(r"^[A-Za-z]:[\\/]", raw) or raw.startswith("\\\\"))
+    if allowed_roots and (os.name == "nt" or not is_win_path):
+        resolved = Path(raw).expanduser().resolve()
+        roots = [Path(r).expanduser().resolve() for r in allowed_roots]
+        if not any(resolved == root or root in resolved.parents for root in roots):
+            raise ValueError(
+                f"Refusing script {str(resolved)!r}: outside allowed script roots {[str(r) for r in roots]}."
+            )
+    return raw
+
+
+def compute_payload_hash(*, lease_id: str, script: str, args: list[str] | tuple[str, ...], cwd: str) -> str:
+    canonical = json.dumps([lease_id, script, list(args), cwd], separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
 
 
 def jobs_root(logs_dir: Path) -> Path:
@@ -66,20 +99,33 @@ def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    for attempt in range(4):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 3:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 @contextmanager
 def _jobs_mutex(logs_dir: Path, timeout_s: float = 10.0) -> Iterator[None]:
+    """Exclusive, owner-token-fenced mutex matching pc/vm.py::_lease_mutex."""
     root = jobs_root(logs_dir)
     root.mkdir(parents=True, exist_ok=True)
     lock = root / ".jobs.mutex"
+    token = f"{os.getpid()}:{secrets.token_hex(8)}"
     deadline = time.monotonic() + timeout_s
     while True:
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             try:
-                os.write(fd, f"{os.getpid()}\n{time.time():.3f}\n".encode("utf-8"))
+                os.write(fd, f"{token}\n{time.time():.3f}\n".encode("utf-8"))
             finally:
                 os.close(fd)
             break
@@ -90,7 +136,11 @@ def _jobs_mutex(logs_dir: Path, timeout_s: float = 10.0) -> Iterator[None]:
                 continue
             if age > MUTEX_STALE_S:
                 try:
-                    lock.unlink()
+                    cur = lock.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    stale_tok = cur[0] if cur else ""
+                    # Re-check content before removing so we never delete a freshly acquired lock
+                    if lock.exists() and (lock.read_text(encoding="utf-8", errors="ignore").splitlines()[:1] == [stale_tok] or not stale_tok):
+                        lock.unlink()
                 except OSError:
                     pass
                 continue
@@ -101,7 +151,9 @@ def _jobs_mutex(logs_dir: Path, timeout_s: float = 10.0) -> Iterator[None]:
         yield
     finally:
         try:
-            lock.unlink()
+            lines = lock.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if lines and lines[0] == token:
+                lock.unlink()
         except OSError:
             pass
 
@@ -123,29 +175,34 @@ def append_event(
         "cad_daddy_sha": git_sha(),
         **payload,
     }
-    try:
-        logs_dir.mkdir(parents=True, exist_ok=True)
-        with open(events_file(logs_dir), "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, sort_keys=True) + "\n")
-    except OSError:
-        pass
+    line = json.dumps(rec, sort_keys=True) + "\n"
+    for attempt in range(3):
+        try:
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            with open(events_file(logs_dir), "a", encoding="utf-8") as f:
+                f.write(line)
+            return
+        except OSError:
+            if attempt == 2:
+                return
+            time.sleep(0.03)
 
 
 def to_guest_path(path: str, *, host_home: Path | str | None = None, share_drive: str = "Z:") -> str:
-    """Translate a macOS/POSIX path under $HOME to a joey-vm Windows Z:\\ path; leave Windows/UNC paths unchanged."""
+    """Translate a macOS/POSIX path under $HOME to a Windows VM share path; leave Windows/UNC paths unchanged."""
     raw = path.strip()
     if not raw:
         return ""
     if re.match(r"^[A-Za-z]:[\\/]", raw) or raw.startswith("\\\\"):
         return raw
+    drive = share_drive.rstrip("\\/")
     if raw.startswith("/"):
         home_str = str(Path.home() if host_home is None else host_home).rstrip("/")
         norm = raw.rstrip("/")
         if norm == home_str:
-            return f"{share_drive.rstrip(chr(92) + '/')}\\"
+            return f"{drive}\\"
         if norm.startswith(home_str + "/"):
             rel = norm[len(home_str) + 1 :]
-            drive = share_drive.rstrip("\\/")
             return f"{drive}\\" + rel.replace("/", "\\")
     p = Path(raw).expanduser()
     home = (Path.home() if host_home is None else Path(host_home)).resolve()
@@ -153,7 +210,6 @@ def to_guest_path(path: str, *, host_home: Path | str | None = None, share_drive
         rel_p = p.resolve().relative_to(home)
     except ValueError:
         return raw
-    drive = share_drive.rstrip("\\/")
     return f"{drive}\\" + "\\".join(rel_p.parts) if rel_p.parts else f"{drive}\\"
 
 
@@ -168,6 +224,27 @@ def _load_requests_index(logs_dir: Path) -> dict[str, str]:
         return {}
 
 
+def _pid_alive(pid: int | None) -> bool | None:
+    if not pid or pid <= 0:
+        return None
+    if os.name == "nt":
+        try:
+            import psutil
+
+            return psutil.pid_exists(int(pid))
+        except Exception:
+            return None
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+
+
 def create_job(
     logs_dir: Path,
     *,
@@ -177,24 +254,39 @@ def create_job(
     backend: str = "local",
     request_id: str = "",
     lease_id: str = "",
+    leases_dir: str = "",
     thread_id: str = "",
     harness: str = "",
     model: str = "",
     profile: str = "",
     now: float | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Create a queued job manifest atomically, honoring idempotent request_id.
+    """Create a queued job manifest atomically, enforcing scoped idempotent request_id.
 
-    Returns (manifest, created_new). If request_id was already seen, returns (existing_manifest, False).
+    Returns (manifest, created_new). Raises RequestConflictError if request_id was already used for
+    a different (lease_id, script, args, cwd). Allows retrying if a prior launch failed before starting.
     """
     req_id = request_id.strip()
+    payload_hash = compute_payload_hash(lease_id=lease_id, script=script, args=args, cwd=cwd)
     with _jobs_mutex(logs_dir):
         t = time.time() if now is None else now
         req_index = _load_requests_index(logs_dir)
         if req_id and req_id in req_index:
-            existing = read_job(logs_dir, req_index[req_id])
+            existing = read_job(logs_dir, req_index[req_id], now=t)
             if existing is not None:
-                return existing, False
+                existing_hash = existing.get("payload_hash") or compute_payload_hash(
+                    lease_id=str(existing.get("lease_id") or ""),
+                    script=str(existing.get("script") or ""),
+                    args=existing.get("args") or [],
+                    cwd=str(existing.get("cwd") or ""),
+                )
+                if existing_hash != payload_hash:
+                    raise RequestConflictError(
+                        f"request_id {req_id!r} already exists for job {existing['job_id']} with different owner or payload."
+                    )
+                # Do not permanently cache a launch that failed before the runner even started
+                if not (existing.get("status") == "failed" and existing.get("started_at") is None):
+                    return existing, False
 
         stamp = datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y%m%d-%H%M%S")
         job_id = f"{stamp}-{secrets.token_hex(4)}"
@@ -205,6 +297,7 @@ def create_job(
             "schema_version": SCHEMA_VERSION,
             "job_id": job_id,
             "request_id": req_id,
+            "payload_hash": payload_hash,
             "status": "queued",
             "cad_daddy_sha": git_sha(),
             "backend": backend,
@@ -212,6 +305,7 @@ def create_job(
             "args": list(args),
             "cwd": cwd,
             "lease_id": lease_id,
+            "leases_dir": leases_dir,
             "thread_id": thread_id,
             "harness": harness,
             "model": model,
@@ -252,40 +346,89 @@ def create_job(
     return manifest, True
 
 
-def read_job(logs_dir: Path, job_id: str, *, now: float | None = None) -> dict[str, Any] | None:
+def read_job(
+    logs_dir: Path,
+    job_id: str,
+    *,
+    now: float | None = None,
+    reconcile_lost: bool = True,
+) -> dict[str, Any] | None:
     p = manifest_path(logs_dir, job_id)
-    if not p.is_file():
-        return None
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
+    data: dict[str, Any] | None = None
+    for attempt in range(4):
+        if not p.is_file():
             return None
-    except (OSError, ValueError):
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                data = raw
+                break
+        except (OSError, ValueError):
+            if attempt == 3:
+                return None
+            time.sleep(0.05 * (attempt + 1))
+    if data is None:
         return None
+
     t = time.time() if now is None else now
     hb = data.get("heartbeat_at")
-    if isinstance(hb, (int, float)):
-        data["heartbeat_age_s"] = round(max(0.0, t - float(hb)), 1)
+    age_s = round(max(0.0, t - float(hb)), 1) if isinstance(hb, (int, float)) else None
+    if age_s is not None:
+        data["heartbeat_age_s"] = age_s
+
+    if reconcile_lost and data.get("status") in ("queued", "running"):
+        stale_limit = float(os.environ.get("CAD_JOB_STALE_S", "300.0"))
+        lost_reason = ""
+        if age_s is not None and age_s > stale_limit:
+            lost_reason = f"runner heartbeat stale ({age_s:.0f}s > {stale_limit:.0f}s)"
+        elif (
+            data.get("backend") == "local"
+            and data.get("runner_pid")
+            and age_s is not None
+            and age_s > 2.0
+            and _pid_alive(int(data["runner_pid"])) is False
+        ):
+            lost_reason = f"local runner pid {data['runner_pid']} exited unexpectedly"
+        if lost_reason:
+            data["status"] = "lost"
+            data["error"] = data.get("error") or lost_reason
+            try:
+                update_job(logs_dir, job_id, status="lost", error=data["error"], finished_at=round(t, 3))
+                append_event(logs_dir, "job_lost", {"job_id": job_id, "reason": lost_reason}, now=t)
+            except Exception:
+                pass
     return data
 
 
 def update_job(logs_dir: Path, job_id: str, **fields: Any) -> dict[str, Any]:
-    with _jobs_mutex(logs_dir):
-        p = manifest_path(logs_dir, job_id)
-        data = json.loads(p.read_text(encoding="utf-8"))
-        data.update(fields)
-        _write_json_atomic(p, data)
-        return data
+    last_err: Exception | None = None
+    for attempt in range(4):
+        try:
+            with _jobs_mutex(logs_dir):
+                p = manifest_path(logs_dir, job_id)
+                data = json.loads(p.read_text(encoding="utf-8"))
+                data.update(fields)
+                _write_json_atomic(p, data)
+                return data
+        except (OSError, ValueError, TimeoutError) as exc:
+            last_err = exc
+            if attempt == 3:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+    assert last_err is not None
+    raise last_err
 
 
 def list_jobs(logs_dir: Path, limit: int = 20) -> list[dict[str, Any]]:
     root = jobs_root(logs_dir)
     if not root.is_dir():
         return []
+    # Sort job directories by name descending first (YYYYMMDD-HHMMSS-<hex>) so we only read the newest manifests.
+    dirs = [e for e in root.iterdir() if e.is_dir() and not e.name.startswith(".")]
+    dirs.sort(key=lambda d: d.name, reverse=True)
     items: list[dict[str, Any]] = []
-    for entry in root.iterdir():
-        if not entry.is_dir() or entry.name.startswith("."):
-            continue
+    cap = max(1, min(limit, 200))
+    for entry in dirs[: cap * 2]:
         mf = entry / "manifest.json"
         if not mf.is_file():
             continue
@@ -295,8 +438,25 @@ def list_jobs(logs_dir: Path, limit: int = 20) -> list[dict[str, Any]]:
                 items.append(data)
         except (OSError, ValueError):
             continue
+        if len(items) >= cap:
+            break
     items.sort(key=lambda d: float(d.get("created_at") or 0.0), reverse=True)
-    return items[: max(1, limit)]
+    return items[:cap]
+
+
+def _read_tail_bounded(path: Path, tail: int, max_bytes: int = MAX_LOG_READ_BYTES) -> tuple[list[str], int, bool]:
+    if not path.is_file():
+        return [], 0, False
+    size = path.stat().st_size
+    truncated = size > max_bytes
+    with open(path, "rb") as f:
+        if truncated:
+            f.seek(size - max_bytes)
+        raw = f.read().decode("utf-8", errors="replace")
+    lines = raw.splitlines()
+    if truncated and lines:
+        lines = lines[1:]  # drop partial first line after mid-file seek
+    return (lines[-tail:] if tail > 0 else lines), size, truncated
 
 
 def read_job_logs(
@@ -310,24 +470,19 @@ def read_job_logs(
     if not jdir.is_dir():
         raise FileNotFoundError(f"Unknown job_id {job_id!r}")
 
-    def _read_tail(p: Path) -> tuple[list[str], int]:
-        if not p.is_file():
-            return [], 0
-        raw = p.read_text(encoding="utf-8", errors="replace")
-        lines = raw.splitlines()
-        return (lines[-tail:] if tail > 0 else lines), p.stat().st_size
-
-    out_lines, out_bytes = _read_tail(jdir / "stdout.log")
-    err_lines, err_bytes = _read_tail(jdir / "stderr.log")
-    result: dict[str, Any] = {
-        "job_id": job_id,
-        "stdout_bytes": out_bytes,
-        "stderr_bytes": err_bytes,
-    }
+    result: dict[str, Any] = {"job_id": job_id}
     if stream in ("stdout", "combined"):
+        out_lines, out_bytes, out_trunc = _read_tail_bounded(jdir / "stdout.log", tail)
         result["stdout"] = out_lines
+        result["stdout_bytes"] = out_bytes
+        if out_trunc:
+            result["stdout_truncated"] = True
     if stream in ("stderr", "combined"):
+        err_lines, err_bytes, err_trunc = _read_tail_bounded(jdir / "stderr.log", tail)
         result["stderr"] = err_lines
+        result["stderr_bytes"] = err_bytes
+        if err_trunc:
+            result["stderr_truncated"] = True
     return result
 
 
@@ -344,12 +499,13 @@ def request_cancel(logs_dir: Path, job_id: str, *, reason: str = "user requested
 
 
 def write_ephemeral_lease_token(logs_dir: Path, job_id: str, token: str) -> Path:
-    """Write a short-lived token file that job_runner.py reads and immediately unlinks on startup."""
+    """Atomically create a 0600 short-lived token file that job_runner.py reads and immediately unlinks on startup."""
     p = job_dir(logs_dir, job_id) / ".lease_token"
-    p.write_text(token.strip(), encoding="utf-8")
-    if os.name != "nt":
-        try:
-            os.chmod(p, 0o600)
-        except OSError:
-            pass
+    p.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_TRUNC | os.O_WRONLY
+    fd = os.open(p, flags, 0o600)
+    try:
+        os.write(fd, token.strip().encode("utf-8"))
+    finally:
+        os.close(fd)
     return p

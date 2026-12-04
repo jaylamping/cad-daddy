@@ -57,6 +57,11 @@ def test_lease_lifecycle_tokens_generation_and_no_stale_revival(tmp_path: Path):
     assert l1["thread_id"] == "thread-abc-123"
     assert vm.lease_status_info(l1, now=t0 + 100)[0] == "active"
 
+    # Durable lease file stores only SHA-256 hash, never plaintext owner_token
+    raw_disk = (d / "arm-fea.json").read_text(encoding="utf-8")
+    assert tok1 not in raw_disk
+    assert "owner_token_sha256" in raw_disk
+
     # Another caller cannot overwrite an active lease without the owner token
     with pytest.raises(SystemExit, match="Refusing to overwrite active VM lease"):
         vm.acquire_lease(d, "arm-fea", thread_id="intruder", harness="other", now=t0 + 100)
@@ -113,15 +118,23 @@ def test_lease_rejects_bad_names_and_dead_local_pid(tmp_path: Path):
     assert "exited" in reason
 
 
-def test_draining_blocks_new_lease_acquisition(tmp_path: Path):
+def test_draining_blocks_acquire_beat_and_fences_drain_token(tmp_path: Path):
     d = tmp_path / "leases"
-    d.mkdir(parents=True)
-    vm._set_drain(d, reason="stop")
+    lease = vm.acquire_lease(d, "active-holder", thread_id="t-1")
+    drain = vm._set_drain(d, reason="stop")
     with pytest.raises(SystemExit, match="currently draining"):
         vm.acquire_lease(d, "late-agent", thread_id="t-late")
-    vm._clear_drain(d)
-    lease = vm.acquire_lease(d, "late-agent", thread_id="t-late")
-    assert lease["lease_id"] == "late-agent"
+    with pytest.raises(SystemExit, match="currently draining"):
+        vm.beat_lease(d, "active-holder", owner_token=lease["owner_token"])
+    # Existing running jobs may still beat during drain when allow_during_drain=True
+    vm.beat_lease(d, "active-holder", owner_token=lease["owner_token"], allow_during_drain=True)
+    # Concurrent drain cannot overwrite active drain, and wrong drain_token cannot clear it
+    with pytest.raises(SystemExit, match="already draining"):
+        vm._set_drain(d, reason="second-stop")
+    vm._clear_drain(d, drain_token="wrong-drain-token")
+    assert vm.read_drain_state(d) is not None
+    vm._clear_drain(d, drain_token=drain["drain_token"])
+    assert vm.read_drain_state(d) is None
 
 
 def test_exec_requires_active_lease_and_token(tmp_path: Path, monkeypatch):
@@ -212,7 +225,7 @@ def test_build_exec_command_never_uses_unsupported_cwd_flag():
     assert "--cwd" not in with_cwd
     assert "-EncodedCommand" in with_cwd
     decoded = base64.b64decode(with_cwd[-1]).decode("utf-16le")
-    assert "Set-Location 'Z:\\code\\cad-daddy'" in decoded
+    assert "Set-Location -ErrorAction Stop 'Z:\\code\\cad-daddy'" in decoded
     assert "exit $LASTEXITCODE" in decoded
 
     ps_cwd = vm.build_exec_command(
@@ -221,7 +234,7 @@ def test_build_exec_command_never_uses_unsupported_cwd_flag():
         cwd=r"Z:\code\cad-daddy",
     )
     assert "--cwd" not in ps_cwd
-    assert base64.b64decode(ps_cwd[-1]).decode("utf-16le") == "Set-Location 'Z:\\code\\cad-daddy'; python solidworks/selftest.py"
+    assert base64.b64decode(ps_cwd[-1]).decode("utf-16le") == "Set-Location -ErrorAction Stop 'Z:\\code\\cad-daddy'; python solidworks/selftest.py"
 
 
 def test_start_refuses_running_vm_below_requested_profile_ram(tmp_path: Path, monkeypatch):

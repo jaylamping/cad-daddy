@@ -19,6 +19,7 @@ The calls are those of cad/scripts/fea/p3_fea.py and hub_seat.py on branch left-
 """
 import contextlib
 import ctypes
+import math
 import os
 import re
 import threading
@@ -865,14 +866,14 @@ def judge(series, limits, need=2.0, tol=0.05, required=None):
         if set(need) != set(series):
             raise Failed(f'judge: need dict must have the same keys as series: {sorted(set(series) ^ set(need))}')
         need_map = {k: float(v) for k, v in need.items()}
-        bad_need = [k for k, v in need_map.items() if not v > 0]
+        bad_need = [k for k, v in need_map.items() if not (math.isfinite(v) and v > 0)]
         if bad_need:
-            raise Failed(f'judge: need must be over zero for {bad_need}')
+            raise Failed(f'judge: need must be finite and over zero for {bad_need}')
         need_out = need_map
     else:
         need_scalar = float(need)
-        if not need_scalar > 0:
-            raise Failed(f'judge: need must be over zero, got {need}')
+        if not (math.isfinite(need_scalar) and need_scalar > 0):
+            raise Failed(f'judge: need must be finite and over zero, got {need}')
         need_map = {k: need_scalar for k in series}
         need_out = need_scalar
     rows, lowest = [], None
@@ -888,8 +889,8 @@ def judge(series, limits, need=2.0, tol=0.05, required=None):
 
     for key, vals in series.items():
         vals, limit, row_need = [float(v) for v in vals], float(limits[key]), need_map[key]
-        if not vals or not all(v >= 0 for v in vals) or not limit > 0:     # written so that nan is refused too
-            raise Failed(f'judge: "{key}" needs at least one value, none negative, and a limit over zero: {vals}, {limit}')
+        if not vals or not all(math.isfinite(v) and v >= 0 for v in vals) or not (math.isfinite(limit) and limit > 0):
+            raise Failed(f'judge: "{key}" needs at least one finite value, none negative, and a finite limit over zero: {vals}, {limit}')
         last = vals[-1]
         step = share(vals[-2], last) if len(vals) > 1 else None
         before = share(vals[-3], vals[-2]) if len(vals) > 2 else None

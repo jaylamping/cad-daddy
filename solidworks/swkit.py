@@ -247,7 +247,19 @@ def _verify_export(path):
                 if n == 0:
                     raise Failed(f'export check failed: {p} binary STL has 0 triangles')
                 return
-        verts = sum(1 for ln in raw.decode('ascii', 'ignore').splitlines() if ln.strip().startswith('vertex'))
+        verts = 0
+        for ln in raw.decode('ascii', 'ignore').splitlines():
+            parts = ln.strip().split()
+            if parts and parts[0] == 'vertex':
+                if len(parts) != 4:
+                    raise Failed(f'export check failed: {p} has malformed ASCII STL vertex line: {ln!r}')
+                try:
+                    coords = [float(c) for c in parts[1:4]]
+                except ValueError:
+                    raise Failed(f'export check failed: {p} has non-numeric ASCII STL vertex: {ln!r}') from None
+                if not all(math.isfinite(c) for c in coords):
+                    raise Failed(f'export check failed: {p} has non-finite ASCII STL vertex: {ln!r}')
+                verts += 1
         if verts == 0 or verts % 3 != 0:
             raise Failed(f'export check failed: {p} is not a valid binary or ASCII STL')
     elif ext in ('.step', '.stp'):

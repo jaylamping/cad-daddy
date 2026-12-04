@@ -34,6 +34,7 @@ DEFAULTS: dict[str, Any] = {
     "vm": {
         "name": "Windows 11",
         "hostname": "cad-vm",
+        "share_drive": "Z:",
         "host_repo_share": "",
         "leases_dir_posix": "~/.cad-daddy/vm-leases",
         "leases_dir_windows": r"Z:\.cad-daddy\vm-leases",
@@ -60,6 +61,7 @@ DEFAULTS: dict[str, Any] = {
         "token_file": "~/.cad-daddy/api.token",
         "serve_host": "127.0.0.1",
         "serve_port": 8443,
+        "allowed_script_roots": [],
     },
     "printer": {
         "bed_mm": 256.0,
@@ -136,6 +138,9 @@ def load_config(
         cfg["backend"]["default"] = environ["CAD_BACKEND"]
     if "CAD_ENDPOINT" in environ:
         cfg["backend"]["endpoint"] = environ["CAD_ENDPOINT"]
+    if "CAD_ALLOWED_SCRIPT_ROOTS" in environ:
+        raw_roots = environ["CAD_ALLOWED_SCRIPT_ROOTS"]
+        cfg["backend"]["allowed_script_roots"] = [r.strip() for r in raw_roots.split(os.pathsep) if r.strip()]
 
     return cfg
 
@@ -171,7 +176,7 @@ def heavy_lock_from_config(cfg: dict[str, Any] | None = None, *, env: dict[str, 
 
 
 def guest_repo_share_from_config(cfg: dict[str, Any] | None = None, *, env: dict[str, str] | None = None) -> str:
-    """Resolve the Windows VM share path for this repository (explicit config or auto-mapped from $HOME -> Z:\\)."""
+    """Resolve the Windows VM share path for this repository (explicit config or auto-mapped from $HOME -> share_drive)."""
     environ = os.environ if env is None else env
     if environ.get("CAD_GUEST_REPO_SHARE"):
         return environ["CAD_GUEST_REPO_SHARE"].strip()
@@ -179,23 +184,44 @@ def guest_repo_share_from_config(cfg: dict[str, Any] | None = None, *, env: dict
     configured = str(c["vm"].get("host_repo_share") or "").strip()
     if configured:
         return configured
+    drive = str(c["vm"].get("share_drive") or "Z:").rstrip("\\/")
     try:
         rel = REPO_ROOT.resolve().relative_to(Path.home().resolve())
-        return "Z:\\" + "\\".join(rel.parts) if rel.parts else "Z:\\"
+        return f"{drive}\\" + "\\".join(rel.parts) if rel.parts else f"{drive}\\"
     except ValueError:
-        return r"Z:\code\cad-daddy"
+        return f"{drive}\\code\\cad-daddy"
 
 
 def vm_leases_dir_from_config(cfg: dict[str, Any] | None = None, *, env: dict[str, str] | None = None) -> Path:
-    """Resolve shared VM lease directory (macOS ~/.cad-daddy/vm-leases <-> joey-vm Z:\\.cad-daddy\\vm-leases)."""
+    """Resolve shared VM lease directory (macOS ~/.cad-daddy/vm-leases <-> VM share, with native Windows fallback)."""
     environ = os.environ if env is None else env
     if environ.get("CAD_VM_LEASES_DIR"):
         return Path(environ["CAD_VM_LEASES_DIR"]).expanduser()
     c = load_config(env=environ) if cfg is None else cfg
     vm_cfg = c["vm"]
     if os.name == "nt":
-        return Path(vm_cfg["leases_dir_windows"])
+        target = Path(vm_cfg["leases_dir_windows"])
+        if not target.drive or Path(target.drive + "\\").exists():
+            return target
+        return Path.home() / ".cad-daddy" / "vm-leases"
     return Path(vm_cfg["leases_dir_posix"]).expanduser()
+
+
+def allowed_script_roots_from_config(cfg: dict[str, Any] | None = None, *, env: dict[str, str] | None = None) -> list[Path]:
+    """Resolve allowed root directories for submitted scripts."""
+    environ = os.environ if env is None else env
+    c = load_config(env=environ) if cfg is None else cfg
+    configured = c.get("backend", {}).get("allowed_script_roots") or []
+    if configured:
+        return [Path(p).expanduser().resolve() for p in configured]
+    roots = [REPO_ROOT.resolve()]
+    try:
+        cwd = Path.cwd().resolve()
+        if cwd not in roots:
+            roots.append(cwd)
+    except OSError:
+        pass
+    return roots
 
 
 def logs_dir_from_config(cfg: dict[str, Any] | None = None, *, env: dict[str, str] | None = None) -> Path:

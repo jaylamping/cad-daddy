@@ -158,3 +158,11 @@ def test_big_solve_creates_missing_parent_directory(tmp_path):
     assert not lock.exists()
 
 
+def test_solve_lock_refuses_stale_takeover_while_solver_process_is_alive(tmp_path, monkeypatch):
+    lock = tmp_path / "solve.lock"
+    lock.write_text("dead-python\n999999999\n1.0\n")
+    monkeypatch.setattr(sw_instance, "_active_solver_pids", lambda: ["cwanalysisproc.exe:4242"])
+    holder = sw_instance._solve_lock_holder(str(lock))
+    assert holder is not None and "cwanalysisproc.exe:4242" in holder
+
+

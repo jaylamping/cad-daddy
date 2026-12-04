@@ -55,6 +55,11 @@ def test_verify_export_checks_stl_and_step(tmp_path: Path):
     with pytest.raises(swkit.Failed, match="not a valid"):
         swkit._verify_export(corrupt_stl)
 
+    bad_ascii_stl = tmp_path / "bad_ascii.stl"
+    bad_ascii_stl.write_text("solid x\nvertex foo bar baz\nvertex 0 0 0\nvertex 1 0 0\nendsolid x\n", encoding="ascii")
+    with pytest.raises(swkit.Failed, match="non-numeric ASCII STL vertex"):
+        swkit._verify_export(bad_ascii_stl)
+
     good_step = tmp_path / "good.step"
     good_step.write_bytes(b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n")
     swkit._verify_export(good_step)

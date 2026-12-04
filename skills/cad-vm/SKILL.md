@@ -31,8 +31,9 @@ cad doctor --json
 cad vm start --profile model \
   --lease my-task --thread-id <your-t3-thread-id> --harness t3-code --model <model> --task "what you are doing"
 
-#    Profiles: slice (16G/8c), model (24G/12c), fea (48G/16c), heavy (60G/16c)
-#    Or acquire separately (works from BOTH macOS and inside joey-vm; prints JSON with owner_token):
+#    Default profiles: slice (8G/4c), model (16G/8c), fea (32G/12c), heavy (48G/16c)
+#    (customize per machine in ~/.cad-daddy.toml)
+#    Or acquire separately (works from host, inside VM, or remotely when CAD_ENDPOINT is set):
 cad vm lease acquire my-task --thread-id <your-t3-thread-id> --harness t3-code --task "..."
 
 export CAD_VM_LEASE=my-task
