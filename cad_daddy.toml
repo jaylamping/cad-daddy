@@ -47,6 +47,24 @@ mem_gb = 60
 cpus = 16
 description = "Large FEA runs (unload extra local LLMs on host first)"
 
+[logs]
+# Canonical append-only log + detached job sink (readable from macOS without waking joey-vm).
+# SolidWorks active scratch stays on fast local C: inside Windows.
+dir_posix = "~/.cad-daddy/logs"
+dir_windows = 'Z:\.cad-daddy\logs'
+scratch_dir_windows = 'C:\Temp\cad-daddy\jobs'
+scratch_dir_posix = "~/.cad-daddy/scratch"
+
+[backend]
+# Execution backend: "auto" (http if endpoint set -> parallels on macOS -> local), "parallels", "local", or "http"
+default = "auto"
+# Optional remote cad-daddy HTTP API endpoint (e.g. Tailscale Serve HTTPS URL or tunnel URL; env CAD_ENDPOINT wins)
+endpoint = ""
+# Bearer token file for `cad serve` and remote `http` backend (env CAD_API_TOKEN wins)
+token_file = "~/.cad-daddy/api.token"
+serve_host = "127.0.0.1"
+serve_port = 8443
+
 [printer]
 bed_mm = 256.0
 overhang_deg = 45.0

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import os
+import subprocess
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,19 @@ DEFAULTS: dict[str, Any] = {
             "fea": {"mem_gb": 48, "cpus": 16, "description": "Contact FEA and sweeps"},
             "heavy": {"mem_gb": 60, "cpus": 16, "description": "Large FEA runs"},
         },
+    },
+    "logs": {
+        "dir_posix": "~/.cad-daddy/logs",
+        "dir_windows": r"Z:\.cad-daddy\logs",
+        "scratch_dir_windows": r"C:\Temp\cad-daddy\jobs",
+        "scratch_dir_posix": "~/.cad-daddy/scratch",
+    },
+    "backend": {
+        "default": "auto",
+        "endpoint": "",
+        "token_file": "~/.cad-daddy/api.token",
+        "serve_host": "127.0.0.1",
+        "serve_port": 8443,
     },
     "printer": {
         "bed_mm": 256.0,
@@ -110,6 +124,10 @@ def load_config(path: str | Path | None = None, *, env: dict[str, str] | None = 
         m["heavy_solve_lock"] = environ["FEA_SOLVE_LOCK"]
     if "CAD_VM_NAME" in environ:
         cfg["vm"]["name"] = environ["CAD_VM_NAME"]
+    if "CAD_BACKEND" in environ:
+        cfg["backend"]["default"] = environ["CAD_BACKEND"]
+    if "CAD_ENDPOINT" in environ:
+        cfg["backend"]["endpoint"] = environ["CAD_ENDPOINT"]
 
     return cfg
 
@@ -154,3 +172,102 @@ def vm_leases_dir_from_config(cfg: dict[str, Any] | None = None, *, env: dict[st
     if os.name == "nt":
         return Path(vm_cfg["leases_dir_windows"])
     return Path(vm_cfg["leases_dir_posix"]).expanduser()
+
+
+def logs_dir_from_config(cfg: dict[str, Any] | None = None, *, env: dict[str, str] | None = None) -> Path:
+    """Resolve canonical append-only log & job manifest sink (macOS ~/.cad-daddy/logs <-> joey-vm Z:\\.cad-daddy\\logs)."""
+    environ = os.environ if env is None else env
+    if environ.get("CAD_LOGS_DIR"):
+        return Path(environ["CAD_LOGS_DIR"]).expanduser()
+    c = load_config(env=environ) if cfg is None else cfg
+    logs_cfg = c["logs"]
+    if os.name == "nt":
+        target = Path(logs_cfg["dir_windows"])
+        # On native Windows workstations without a Z: share, fall back cleanly to local user home
+        if not target.drive or Path(target.drive + "\\").exists():
+            return target
+        return Path.home() / ".cad-daddy" / "logs"
+    return Path(logs_cfg["dir_posix"]).expanduser()
+
+
+def scratch_dir_from_config(cfg: dict[str, Any] | None = None, *, env: dict[str, str] | None = None) -> Path:
+    """Resolve fast local scratch directory for active SolidWorks job files."""
+    environ = os.environ if env is None else env
+    if environ.get("CAD_SCRATCH_DIR"):
+        return Path(environ["CAD_SCRATCH_DIR"]).expanduser()
+    c = load_config(env=environ) if cfg is None else cfg
+    logs_cfg = c["logs"]
+    if os.name == "nt":
+        return Path(logs_cfg["scratch_dir_windows"])
+    return Path(logs_cfg["scratch_dir_posix"]).expanduser()
+
+
+def api_token_from_config(cfg: dict[str, Any] | None = None, *, env: dict[str, str] | None = None) -> str:
+    """Resolve API bearer token from CAD_API_TOKEN env var or configured token file."""
+    environ = os.environ if env is None else env
+    if environ.get("CAD_API_TOKEN"):
+        return environ["CAD_API_TOKEN"].strip()
+    c = load_config(env=environ) if cfg is None else cfg
+    tf = Path(c["backend"].get("token_file", "~/.cad-daddy/api.token")).expanduser()
+    if tf.is_file():
+        try:
+            return tf.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+    return ""
+
+
+_GIT_SHA_CACHE: str | None = None
+
+
+def _git_sha_from_dotgit(root: Path) -> str:
+    """Fallback pure-Python SHA reader when git is absent or refuses a network share (safe.directory)."""
+    dotgit = root / ".git"
+    if dotgit.is_file():
+        line = dotgit.read_text(encoding="utf-8", errors="ignore").strip()
+        if line.startswith("gitdir:"):
+            dotgit = (root / line.split(":", 1)[1].strip()).resolve()
+    head = dotgit / "HEAD"
+    if not head.is_file():
+        return "unknown"
+    ref = head.read_text(encoding="utf-8", errors="ignore").strip()
+    if ref.startswith("ref:"):
+        ref_name = ref.split(":", 1)[1].strip()
+        ref_file = dotgit / ref_name
+        if ref_file.is_file():
+            return ref_file.read_text(encoding="utf-8", errors="ignore").strip()[:12] or "unknown"
+        packed = dotgit / "packed-refs"
+        if packed.is_file():
+            for ln in packed.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not ln.startswith("#") and ln.endswith(" " + ref_name):
+                    return ln.split()[0][:12]
+        return "unknown"
+    return ref[:12] if len(ref) >= 7 else "unknown"
+
+
+def git_sha(repo_root: Path | None = None) -> str:
+    """Return short git SHA of cad-daddy (or 'unknown' if outside git)."""
+    global _GIT_SHA_CACHE
+    if repo_root is None and _GIT_SHA_CACHE is not None:
+        return _GIT_SHA_CACHE
+    root = REPO_ROOT if repo_root is None else repo_root
+    sha = "unknown"
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "--short=12", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        ).strip()
+        if out:
+            sha = out
+    except Exception:
+        pass
+    if sha == "unknown":
+        try:
+            sha = _git_sha_from_dotgit(root)
+        except OSError:
+            sha = "unknown"
+    if repo_root is None:
+        _GIT_SHA_CACHE = sha
+    return sha

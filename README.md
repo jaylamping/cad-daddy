@@ -13,29 +13,41 @@ plain Markdown, and the benchmark grades results, not style.
 | --- | --- |
 | [cad_daddy.toml](cad_daddy.toml) | Machine, `joey-vm` RAM/CPU profiles, lock/claims paths, printer limits, and material presets (`PETG`, `STEEL`, `BRASS`, `AL6061`, `PA_CF`) |
 | [solidworks/](solidworks/) | `swkit.py` (modelling), `swfea.py` (static + contact studies, `judge()`), `sheet.py` (8-view picture sheets, `inside()`, `loft_twist()`, `printability()`), `sw_instance.py` (per-job isolated instances + keeper), `sw_kill.py` (safe cleanup), `selftest.py` (194 checks against hand answers), [RULES.md](solidworks/RULES.md) |
-| [pc/](pc/) | `vm.py` (start/size/exec/stop Parallels `joey-vm` with host + oMLX RAM budget checks), `config.py` (TOML + env loader), `keepawake.py` + `keepawake_mac.sh` (keep Mac awake during VM solves), `capped.py` (memory-capped Python), `claims.py`, `sw_watch.py`, `run_metrics.py`, `metrics_table.py` |
+| [pc/](pc/) | `cli.py` (unified `cad` CLI + `cad contract --json`), `backends.py` (Parallels / Local / HTTP pluggable backends), `jobs.py` + `job_runner.py` (detached guest runner with auto-lease heartbeat + `events.jsonl`), `server.py` (bearer-authed `/v1` HTTP bridge), `tunnel.py` (optional Tailscale Serve helper), `vm.py` (tokenized VM leases & host/oMLX RAM budget), `config.py`, `keepawake.py` + `keepawake_mac.sh`, `capped.py`, `claims.py`, `sw_watch.py`, `run_metrics.py`, `metrics_table.py` |
 | [skills/](skills/) | Compact, task-scoped Agent Skills (`cad-vm`, `cad-model`, `cad-fea`, `cad-review`) for Claude Code, Codex, Antigravity, OpenCode, and Pi |
 | [playbook/](playbook/README.md) | Detailed reference pages (session, COM, modelling, export, FEA, judgment, done, workflow) and [EVAL.md](playbook/EVAL.md) |
 | [eval/](eval/) | Four task sets (routine, depth, design sense, stress) and graded multi-model runs |
 
-## Start here (`joey-vm` on macOS)
+## Start here (`cad` CLI + `joey-vm` on macOS)
 
-1. Check VM + host/oMLX RAM budget and acquire a **mandatory** tokenized VM lease (recording your thread/session ID so other agents know `joey-vm` is in use):
+Install `cad` onto `PATH` (editable):
+
+```bash
+uv tool install --editable .
+cad contract --json   # complete machine-readable CLI, exit-code, env-var, and HTTP /v1 contract
+```
+
+1. Check backend, VM + host/oMLX RAM budget, and acquire a **mandatory** tokenized VM lease:
    ```bash
-   python3 pc/vm.py status
-   python3 pc/vm.py start --profile model \
+   cad doctor --json
+   cad vm start --profile model \
      --lease my-session --thread-id <thread-id> --harness t3-code --task "selftest"
    # Capture the printed owner_token:
    export CAD_VM_LEASE=my-session CAD_VM_LEASE_TOKEN=<owner_token>
    ```
-2. Run the SolidWorks self-test inside `joey-vm` (must print `PASS`; auto-refreshes your lease):
+2. Run a detached SolidWorks job inside `joey-vm` (auto-beats lease, survives harness timeouts, logs to `~/.cad-daddy/logs/events.jsonl`):
    ```bash
-   python3 pc/vm.py selftest
-   python3 pc/vm.py lease release my-session
+   cad job submit --script solidworks/selftest.py --request-id st-model --wait -- model
+   cad job logs <job_id>
+   cad vm lease release my-session
    ```
-3. For agents: load the relevant skill under [skills/](skills/) (`cad-vm`, `cad-model`, `cad-fea`, `cad-review`) and
-   consult [playbook/README.md](playbook/README.md) for deep dives.
-4. To benchmark another model: [playbook/EVAL.md](playbook/EVAL.md#running-it-on-another-model).
+3. Optional remote/frontend-agnostic access (`cad serve` + optional Tailscale HTTPS):
+   ```bash
+   cad serve --port 8443           # bearer-authenticated /v1 HTTP API on 127.0.0.1:8443
+   cad tunnel up --port 8443       # optional Tailscale Serve HTTPS exposure (or use cloudflared/SSH)
+   ```
+4. For agents: run `cad contract --json`, load the relevant skill under [skills/](skills/) (`cad-vm`, `cad-model`, `cad-fea`, `cad-review`), and consult [playbook/README.md](playbook/README.md) for deep dives.
+5. To benchmark another model: [playbook/EVAL.md](playbook/EVAL.md#running-it-on-another-model).
 
 ## Repository Boundaries & Integration (3-Repo Architecture)
 

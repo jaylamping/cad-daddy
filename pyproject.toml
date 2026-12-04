@@ -25,6 +25,7 @@ dev = [
 ]
 
 [project.scripts]
+cad = "pc.cli:main"
 cad-vm = "pc.vm:main"
 
 [tool.setuptools]
