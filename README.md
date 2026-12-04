@@ -79,8 +79,8 @@ cad audit --json --write-brief brief.md    # Advance watermark and emit sanitize
 ```
 
 To run a daily impartial audit automatically without waking the CAD VM:
-- **Via agent scheduler (e.g. T3 `/schedule`):** Schedule daily at `07:30` following [skills/cad-audit/SKILL.md](skills/cad-audit/SKILL.md) — peeks with `cad audit --dry-run --json`, exits silently on quiet days, and opens a **draft PR** (never auto-merged) only when real regressions or recurring faults accumulate.
-- **Via macOS `launchd` / `cron`:** Run `cad audit --fail-on-findings --write-brief ~/.cad-daddy/logs/latest-audit.md` and trigger notifications or an agent run only on exit code `1`.
+- **Via agent scheduler (e.g. T3 `/schedule`):** Schedule daily at `07:30` following [skills/cad-audit/SKILL.md](skills/cad-audit/SKILL.md) — runs one atomic `cad audit --json --write-brief ~/.cad-daddy/logs/latest-audit.md`, exits silently when `actionable` is `false`, and opens a **draft PR** (never auto-merged) only when real regressions or recurring faults accumulate.
+- **Via macOS `launchd` / `cron`:** Run `cad audit --fail-on-findings --write-brief ~/.cad-daddy/logs/latest-audit.md --json` and trigger notifications or an agent run ONLY on exit code `6` (with `ok == true`, `actionable == true`, and `brief_written` set; exit `1` indicates an operational error).
 
 ## Native Windows Workstation Usage
 

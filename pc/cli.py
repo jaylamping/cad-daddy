@@ -46,14 +46,16 @@ import tunnel  # noqa: E402
 import vm  # noqa: E402
 
 CONTRACT_VERSION = "1.2"
+EXIT_FINDINGS = 6
 
 EXIT_CODES = {
-    "0": "Success (command or waited job succeeded).",
+    "0": "Success (command or waited job succeeded; or `cad friction`/`cad audit` found no actionable issues).",
     "1": "Execution error (script failed, job failed/cancelled/lost, or unexpected error).",
     "2": "Invalid CLI arguments, disallowed script path, or missing required configuration.",
     "3": "Conflict or busy (missing/mismatched VM lease token, draining VM, request_id payload mismatch, active blocker).",
     "4": "Backend unavailable (VM stopped, prlctl missing, or remote endpoint unreachable).",
     "5": "Wait timeout elapsed (detached job continues running; resume with `cad job wait <job_id>`).",
+    "6": "Actionable friction/audit findings detected (returned only when `--fail-on-findings` is passed).",
 }
 
 
@@ -586,13 +588,21 @@ def _cmd_friction(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     leases_dir = Path(args.leases_dir).expanduser() if args.leases_dir else vm_leases_dir_from_config(cfg)
     runs_roots = [Path(r).expanduser() for r in (args.runs_root or [])]
     try:
+        since_hours = friction.validate_since_hours(args.since_hours)
         report = friction.analyze_friction(
             logs_dir=logs_dir,
             leases_dir=leases_dir,
             runs_roots=runs_roots or None,
-            since_hours=float(args.since_hours),
+            since_hours=since_hours,
         )
-    except (ValueError, OSError) as exc:
+        report.pop("_next_state", None)
+    except ValueError as exc:
+        if as_json:
+            _emit({"ok": False, "error": str(exc), "exit_code": EXIT_USAGE}, as_json=True)
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except OSError as exc:
         if as_json:
             _emit({"ok": False, "error": str(exc), "exit_code": EXIT_ERROR}, as_json=True)
         else:
@@ -600,7 +610,7 @@ def _cmd_friction(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         return EXIT_ERROR
     _emit(report, as_json=as_json, text=friction.format_friction_text(report))
     if args.fail_on_findings and report.get("actionable"):
-        return EXIT_ERROR
+        return EXIT_FINDINGS
     return EXIT_OK
 
 
@@ -611,29 +621,24 @@ def _cmd_audit(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     wm_path = Path(args.watermark_file).expanduser() if args.watermark_file else None
     runs_roots = [Path(r).expanduser() for r in (args.runs_root or [])]
     brief_path = Path(args.write_brief).expanduser() if args.write_brief else None
-    if brief_path is not None and (brief_path.is_symlink() or brief_path.parent.is_symlink()):
-        msg = f"Refusing symlinked brief path: {brief_path}"
-        if as_json:
-            _emit({"ok": False, "error": msg, "exit_code": EXIT_USAGE}, as_json=True)
-        else:
-            print(f"error: {msg}", file=sys.stderr)
-        return EXIT_USAGE
     try:
+        since_hours = friction.validate_since_hours(args.since_hours)
         result = daily_audit.run_daily_audit(
             logs_dir=logs_dir,
             leases_dir=leases_dir,
             runs_roots=runs_roots or None,
             watermark_file=wm_path,
-            since_hours=float(args.since_hours),
+            write_brief_path=brief_path,
+            since_hours=since_hours,
             dry_run=bool(args.dry_run),
         )
-        if brief_path is not None and result.get("actionable"):
-            brief_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = brief_path.with_name(f".{brief_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
-            tmp.write_text(result["brief_markdown"], encoding="utf-8")
-            os.replace(tmp, brief_path)
-            result["brief_written"] = str(brief_path)
-    except (ValueError, OSError, TimeoutError) as exc:
+    except ValueError as exc:
+        if as_json:
+            _emit({"ok": False, "error": str(exc), "exit_code": EXIT_USAGE}, as_json=True)
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except (OSError, TimeoutError) as exc:
         code = EXIT_BUSY if isinstance(exc, TimeoutError) else EXIT_ERROR
         if as_json:
             _emit({"ok": False, "error": str(exc), "exit_code": code}, as_json=True)
@@ -651,7 +656,7 @@ def _cmd_audit(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         print(friction.format_friction_text(result))
 
     if args.fail_on_findings and result.get("actionable"):
-        return EXIT_ERROR
+        return EXIT_FINDINGS
     return EXIT_OK
 
 
@@ -842,7 +847,7 @@ def build_parser(cfg: dict[str, Any]) -> argparse.ArgumentParser:
     p_fric.add_argument("--logs-dir", default="", help="Override logs directory (default from config)")
     p_fric.add_argument("--leases-dir", default="", help="Override VM leases directory (default from config)")
     p_fric.add_argument("--runs-root", action="append", default=[], help="Optional root folder(s) to scan for runs.log")
-    p_fric.add_argument("--fail-on-findings", action="store_true", help="Exit 1 when actionable findings exist")
+    p_fric.add_argument("--fail-on-findings", action="store_true", help="Exit 6 when actionable findings exist")
 
     p_aud = sub.add_parser(
         "audit",
@@ -855,8 +860,8 @@ def build_parser(cfg: dict[str, Any]) -> argparse.ArgumentParser:
     p_aud.add_argument("--watermark-file", default="", help="Override watermark state JSON path")
     p_aud.add_argument("--runs-root", action="append", default=[], help="Optional root folder(s) to scan for runs.log")
     p_aud.add_argument("--dry-run", action="store_true", help="Audit without advancing the watermark")
-    p_aud.add_argument("--write-brief", default="", help="Write markdown audit brief to path when actionable")
-    p_aud.add_argument("--fail-on-findings", action="store_true", help="Exit 1 when actionable findings exist")
+    p_aud.add_argument("--write-brief", default="", help="Write markdown audit brief to path BEFORE advancing watermark when actionable")
+    p_aud.add_argument("--fail-on-findings", action="store_true", help="Exit 6 when actionable findings exist")
 
     sub.add_parser("vm", help="Manage local Parallels CAD VM and mandatory tokenized leases (delegates to pc/vm.py)")
     sub.add_parser("inspect", help="STL picture sheets, printability, and mesh diff (delegates to solidworks/sheet.py)")
