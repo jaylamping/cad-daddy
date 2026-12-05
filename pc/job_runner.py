@@ -221,7 +221,7 @@ def _terminate_child_gracefully(proc: subprocess.Popen[bytes], grace_s: float) -
     return proc.poll() is not None, forced
 
 
-def run_job(job_dir: Path, logs_dir: Path) -> int:
+def run_job(job_dir: Path, logs_dir: Path, *, allowed_roots: list[Path] | None = None) -> int:
     if not _claim_runner_slot(job_dir):
         return 0
     try:
@@ -265,10 +265,11 @@ def run_job(job_dir: Path, logs_dir: Path) -> int:
 
     try:
         from config import allowed_script_roots_from_config  # noqa: E402
+        roots = [Path(r).expanduser().resolve() for r in allowed_roots] if allowed_roots else allowed_script_roots_from_config(cfg)
         script = validate_script_path(
             str(mf["script"]),
             cwd=str(mf.get("cwd") or ""),
-            allowed_roots=allowed_script_roots_from_config(cfg),
+            allowed_roots=roots,
         )
     except ValueError as exc:
         _safe_update(
@@ -459,7 +460,7 @@ def _windows_python_for_detached(exe: str, *, _is_nt: bool | None = None) -> str
     return exe
 
 
-def spawn_detached(job_dir: Path, logs_dir: Path) -> int:
+def spawn_detached(job_dir: Path, logs_dir: Path, *, allowed_roots: list[Path] | None = None) -> int:
     """Spawn a fresh job_runner.py detached from the caller's stdio/console/process group and return its PID."""
     cmd = [
         _windows_python_for_detached(sys.executable),
@@ -469,6 +470,8 @@ def spawn_detached(job_dir: Path, logs_dir: Path) -> int:
         "--logs-dir",
         str(logs_dir),
     ]
+    for root in allowed_roots or ():
+        cmd.extend(["--allowed-root", str(root)])
     boot_err = job_dir / "runner_boot.err"
     kwargs: dict[str, object] = {
         "stdin": subprocess.DEVNULL,
@@ -494,17 +497,24 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Detached cad-daddy job runner")
     parser.add_argument("--job-dir", required=True, help="Path to job manifest directory")
     parser.add_argument("--logs-dir", default="", help="Override canonical logs directory")
+    parser.add_argument(
+        "--allowed-root",
+        action="append",
+        default=[],
+        help="Host-validated allowed script root directory (repeatable)",
+    )
     parser.add_argument("--detach", action="store_true", help="Spawn runner fully detached, print PID, and exit immediately")
     args = parser.parse_args(argv)
     jdir = Path(args.job_dir)
     ldir = Path(args.logs_dir) if args.logs_dir else (jdir.parent.parent if jdir.parent.name == "jobs" else logs_dir_from_config())
+    roots = [Path(r) for r in args.allowed_root if str(r).strip()] or None
     if args.detach:
-        pid = spawn_detached(jdir, ldir)
+        pid = spawn_detached(jdir, ldir, allowed_roots=roots)
         # Only the winning runner inside run_job() publishes runner_detach.pid after claiming .runner.lock.
         if sys.stdout is not None:
             print(pid, flush=True)
         return 0
-    return run_job(jdir, ldir)
+    return run_job(jdir, ldir, allowed_roots=roots)
 
 
 if __name__ == "__main__":

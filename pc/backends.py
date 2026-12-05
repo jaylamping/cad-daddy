@@ -46,6 +46,42 @@ class BackendError(RuntimeError):
         self.exit_code = exit_code
 
 
+def _fail_unstarted_job(logs_dir: Path, manifest: dict[str, Any], error: str) -> None:
+    """Mark a queued job failed before runner start, recording finished_at and a job_failed event."""
+    now = time.time()
+    job_id = str(manifest["job_id"])
+    _, changed = jobs.update_job_if_nonterminal(
+        logs_dir,
+        job_id,
+        status="failed",
+        heartbeat_at=round(now, 3),
+        finished_at=round(now, 3),
+        duration_s=0.0,
+        error=error,
+    )
+    if not changed:
+        return
+    jobs.append_event(
+        logs_dir,
+        "job_failed",
+        {
+            "job_id": job_id,
+            "status": "failed",
+            "exit_code": None,
+            "duration_s": 0.0,
+            "script": manifest.get("script", ""),
+            "lease_id": manifest.get("lease_id", ""),
+            "thread_id": manifest.get("thread_id", ""),
+            "harness": manifest.get("harness", ""),
+            "model": manifest.get("model", ""),
+            "stall_files": [],
+            "error": error,
+            "stage": "launch",
+        },
+        now=now,
+    )
+
+
 def _read_valid_pid(pid_file: Path) -> int | None:
     """Read a positive ASCII integer PID (<= 10 digits) from an atomically published PID file."""
     if not pid_file.is_file():
@@ -181,6 +217,8 @@ class LocalBackend:
 
         runner = _PC_DIR / "job_runner.py"
         cmd = [sys.executable, str(runner), "--job-dir", str(jdir), "--logs-dir", str(self.logs_dir)]
+        for root in self.allowed_roots:
+            cmd.extend(["--allowed-root", str(root)])
         boot_err = jdir / "runner_boot.err"
         kwargs: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
@@ -198,7 +236,7 @@ class LocalBackend:
                 proc = subprocess.Popen(cmd, stderr=err_f, **kwargs)
         except Exception as exc:
             (jdir / ".lease_token").unlink(missing_ok=True)
-            jobs.update_job(self.logs_dir, job_id, status="failed", error=f"failed to spawn local runner: {exc}")
+            _fail_unstarted_job(self.logs_dir, manifest, f"failed to spawn local runner: {exc}")
             raise BackendError(f"Failed to launch detached runner: {exc}", exit_code=EXIT_ERROR) from None
         manifest = jobs.update_job(self.logs_dir, job_id, runner_pid=proc.pid)
         return manifest, True
@@ -244,6 +282,35 @@ class ParallelsBackend:
         self.leases_dir = vm_leases_dir_from_config(cfg)
         self.share_drive = str(cfg["vm"].get("share_drive") or "Z:")
         self.allowed_roots = allowed_script_roots_from_config(cfg)
+
+    def _guest_allowed_roots(self) -> list[str]:
+        """Translate host-validated allowed_script_roots into Windows guest paths for job_runner.py."""
+        drive_prefix = self.share_drive.rstrip("\\/").lower() + "\\"
+        roots: list[str] = []
+        for r in self.allowed_roots:
+            gr = jobs.to_guest_path(str(r), share_drive=self.share_drive)
+            if not gr:
+                continue
+            if any(ch in gr for ch in ('"', "\x00", "\n", "\r")):
+                raise BackendError(
+                    f"Cannot transport allowed_script_root {gr!r} to {self.vm_name}: contains unsupported quote/control characters.",
+                    exit_code=EXIT_USAGE,
+                )
+            if not (gr.lower().startswith(drive_prefix) or gr.startswith("\\\\") or (len(gr) >= 3 and gr[1] == ":")):
+                continue
+            # Avoid trailing backslash before a closing quote in Windows MSVCRT argv parsing (e.g. "Z:\").
+            if gr.endswith("\\") and len(gr) == 3 and gr[1] == ":":
+                gr = gr + "."
+            else:
+                gr = gr.rstrip("\\")
+            if gr not in roots:
+                roots.append(gr)
+        if self.allowed_roots and not roots:
+            raise BackendError(
+                f"None of allowed_script_roots {[str(r) for r in self.allowed_roots]} map into guest share {self.share_drive}\\.",
+                exit_code=EXIT_USAGE,
+            )
+        return roots
 
     def health(self) -> dict[str, Any]:
         try:
@@ -378,16 +445,16 @@ class ParallelsBackend:
         drain = vm.read_drain_state(self.leases_dir)
         if drain is not None:
             err = f"VM is draining ({drain.get('reason') or 'shutdown in progress'}); refusing job launch"
-            jobs.update_job(self.logs_dir, job_id, status="failed", error=err)
+            _fail_unstarted_job(self.logs_dir, manifest, err)
             raise BackendError(err, exit_code=EXIT_BUSY)
         try:
             info = vm.vm_info(self.vm_name)
         except SystemExit as exc:
-            jobs.update_job(self.logs_dir, job_id, status="failed", error=str(exc))
+            _fail_unstarted_job(self.logs_dir, manifest, str(exc))
             raise BackendError(str(exc), exit_code=EXIT_UNAVAILABLE) from None
         if info["state"] != "running":
             err = f"VM {self.vm_name} is {info['state']}. Start it first: cad vm start --profile model --lease ..."
-            jobs.update_job(self.logs_dir, job_id, status="failed", error=err)
+            _fail_unstarted_job(self.logs_dir, manifest, err)
             raise BackendError(err, exit_code=EXIT_UNAVAILABLE)
 
         if resolved_tok:
@@ -396,79 +463,149 @@ class ParallelsBackend:
         guest_logs_dir = jobs.to_guest_path(str(self.logs_dir), share_drive=self.share_drive)
         guest_job_dir = jobs.to_guest_path(str(jobs.job_dir(self.logs_dir, job_id)), share_drive=self.share_drive)
         guest_runner = f"{guest_repo}\\pc\\job_runner.py"
+        jdir = jobs.job_dir(self.logs_dir, job_id)
+        try:
+            guest_roots = self._guest_allowed_roots()
+        except BackendError as exc:
+            try:
+                (jdir / ".lease_token").unlink(missing_ok=True)
+            except OSError:
+                pass
+            _fail_unstarted_job(self.logs_dir, manifest, str(exc))
+            raise
+        root_flags = "".join(f' --allowed-root "{gr}"' for gr in guest_roots)
+        vbs_root_flags = "".join(f' --allowed-root ""{gr}""' for gr in guest_roots)
 
         # Spawn job_runner.py detached in the logged-in user session via System32 wscript.exe (GUI subsystem: zero
         # Windows Terminal popups, always on system PATH unlike user-installed pythonw, and WshShell.Run expands user
-        # PATH with SW_HIDE=0), falling back to cmd.exe only if wscript fails and no runner claimed the job.
-        jdir = jobs.job_dir(self.logs_dir, job_id)
+        # PATH with SW_HIDE=0). Both WshShell.Run and cmd.exe expand `%NAME%`, so bypass both with direct `python`
+        # argv whenever any path contains `%`.
         pid_file = jdir / "runner_detach.pid"
         runner_lock = jdir / ".runner.lock"
-        vbs_file = jdir / "launch.vbs"
-        vbs_args = f'""{guest_runner}"" --detach --job-dir ""{guest_job_dir}"" --logs-dir ""{guest_logs_dir}""'
-        try:
-            vbs_file.write_text(
-                "On Error Resume Next\n"
-                'Set sh = CreateObject("WScript.Shell")\n'
-                f'rc = sh.Run("pythonw {vbs_args}", 0, True)\n'
-                "If Err.Number <> 0 Or rc <> 0 Then\n"
-                "  Err.Clear\n"
-                f'  sh.Run "python {vbs_args}", 0, True\n'
-                "End If\n",
-                encoding="utf-8",
-            )
-        except OSError as exc:
-            try:
-                (jdir / ".lease_token").unlink(missing_ok=True)
-            except OSError:
-                pass
-            err = f"failed to write guest launcher script: {exc}"
-            jobs.update_job(self.logs_dir, job_id, status="failed", error=err)
-            raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {err}", exit_code=EXIT_UNAVAILABLE) from None
+        all_paths = [guest_runner, guest_job_dir, guest_logs_dir, *guest_roots]
+        has_percent = any("%" in p for p in all_paths)
 
-        guest_vbs = f"{guest_job_dir}\\launch.vbs"
-        res = vm._prlctl(
-            "exec",
-            self.vm_name,
-            "--current-user",
-            "wscript.exe",
-            "//B",
-            "//NoLogo",
-            guest_vbs,
-            check=False,
-        )
-        launched_pid: int | None = _read_valid_pid(pid_file)
-        if res.returncode == 0 and launched_pid is None and not runner_lock.is_file():
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
+        launched_pid: int | None = None
+        res: subprocess.CompletedProcess[str]
+        if has_percent:
+            root_argv: list[str] = []
+            for gr in guest_roots:
+                root_argv.extend(["--allowed-root", gr])
+            try:
+                res = vm._prlctl(
+                    "exec",
+                    self.vm_name,
+                    "--current-user",
+                    "python",
+                    guest_runner,
+                    "--detach",
+                    "--job-dir",
+                    guest_job_dir,
+                    "--logs-dir",
+                    guest_logs_dir,
+                    *root_argv,
+                    check=False,
+                )
+            except (OSError, SystemExit) as exc:
+                try:
+                    (jdir / ".lease_token").unlink(missing_ok=True)
+                except OSError:
+                    pass
+                err = f"failed to launch guest runner: {exc}"
+                _fail_unstarted_job(self.logs_dir, manifest, err)
+                raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {exc}", exit_code=EXIT_UNAVAILABLE) from None
+        else:
+            vbs_file = jdir / "launch.vbs"
+            vbs_args = f'""{guest_runner}"" --detach --job-dir ""{guest_job_dir}"" --logs-dir ""{guest_logs_dir}""{vbs_root_flags}'
+            try:
+                # Write UTF-16 with BOM so Windows Script Host decodes non-ASCII paths cleanly.
+                vbs_file.write_text(
+                    "On Error Resume Next\n"
+                    'Set sh = CreateObject("WScript.Shell")\n'
+                    f'rc = sh.Run("pythonw {vbs_args}", 0, True)\n'
+                    "If Err.Number <> 0 Or rc <> 0 Then\n"
+                    "  Err.Clear\n"
+                    f'  sh.Run "python {vbs_args}", 0, True\n'
+                    "End If\n",
+                    encoding="utf-16",
+                )
+            except OSError as exc:
+                try:
+                    (jdir / ".lease_token").unlink(missing_ok=True)
+                except OSError:
+                    pass
+                err = f"failed to write guest launcher script: {exc}"
+                _fail_unstarted_job(self.logs_dir, manifest, err)
+                raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {err}", exit_code=EXIT_UNAVAILABLE) from None
+
+            guest_vbs = f"{guest_job_dir}\\launch.vbs"
+            try:
+                res = vm._prlctl(
+                    "exec",
+                    self.vm_name,
+                    "--current-user",
+                    "wscript.exe",
+                    "//B",
+                    "//NoLogo",
+                    guest_vbs,
+                    check=False,
+                )
+            except (OSError, SystemExit) as exc:
+                try:
+                    (jdir / ".lease_token").unlink(missing_ok=True)
+                except OSError:
+                    pass
+                err = f"failed to launch guest runner: {exc}"
+                _fail_unstarted_job(self.logs_dir, manifest, err)
+                raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {exc}", exit_code=EXIT_UNAVAILABLE) from None
+
+            launched_pid = _read_valid_pid(pid_file)
+            if res.returncode == 0 and launched_pid is None and not runner_lock.is_file():
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    launched_pid = _read_valid_pid(pid_file)
+                    if launched_pid is not None or runner_lock.is_file():
+                        break
+                    time.sleep(0.1)
+            # Re-check acknowledgment markers regardless of wscript exit code before falling back.
+            if launched_pid is None:
                 launched_pid = _read_valid_pid(pid_file)
-                if launched_pid is not None or runner_lock.is_file():
-                    break
-                time.sleep(0.1)
-        # Re-check acknowledgment markers regardless of wscript exit code before falling back to cmd.exe.
-        if launched_pid is None:
-            launched_pid = _read_valid_pid(pid_file)
-        runner_started = launched_pid is not None or runner_lock.is_file()
-        if not runner_started:
-            cmd_line = f'python "{guest_runner}" --detach --job-dir "{guest_job_dir}" --logs-dir "{guest_logs_dir}"'
-            res = vm._prlctl("exec", self.vm_name, "--current-user", "cmd.exe", "/c", cmd_line, check=False)
-            launched_pid = _read_valid_pid(pid_file)
             runner_started = launched_pid is not None or runner_lock.is_file()
-        if res.returncode != 0 and not runner_started:
-            try:
-                (jdir / ".lease_token").unlink(missing_ok=True)
-            except OSError:
-                pass
-            err = (res.stderr or res.stdout or f"prlctl exit {res.returncode}").strip()
-            jobs.update_job_if_nonterminal(self.logs_dir, job_id, status="failed", error=f"failed to launch guest runner: {err}")
-            raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {err}", exit_code=EXIT_UNAVAILABLE)
+            if not runner_started:
+                try:
+                    cmd_line = f'python "{guest_runner}" --detach --job-dir "{guest_job_dir}" --logs-dir "{guest_logs_dir}"{root_flags}'
+                    res = vm._prlctl("exec", self.vm_name, "--current-user", "cmd.exe", "/v:off", "/c", cmd_line, check=False)
+                except (OSError, SystemExit) as exc:
+                    if not runner_lock.is_file() and _read_valid_pid(pid_file) is None:
+                        try:
+                            (jdir / ".lease_token").unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        err = f"failed to launch guest runner: {exc}"
+                        _fail_unstarted_job(self.logs_dir, manifest, err)
+                        raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {exc}", exit_code=EXIT_UNAVAILABLE) from None
+                launched_pid = _read_valid_pid(pid_file)
 
         if launched_pid is None:
             launched_pid = _read_valid_pid(pid_file)
-        if launched_pid is None and not runner_lock.is_file():
+        if launched_pid is None and not runner_lock.is_file() and res.returncode == 0:
             pid_line = (res.stdout or "").strip().splitlines()
             cand = pid_line[-1].strip() if pid_line else ""
             if cand.isascii() and cand.isdigit() and len(cand) <= 10 and int(cand) > 0:
                 launched_pid = int(cand)
+        runner_started = launched_pid is not None or runner_lock.is_file()
+        if (res.returncode != 0 or not runner_started) and not runner_started:
+            try:
+                (jdir / ".lease_token").unlink(missing_ok=True)
+            except OSError:
+                pass
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout or f"prlctl exit {res.returncode}").strip()
+            else:
+                err = "guest runner exited without reporting a PID or claiming the job"
+            _fail_unstarted_job(self.logs_dir, manifest, f"failed to launch guest runner: {err}")
+            raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {err}", exit_code=EXIT_UNAVAILABLE)
+
         if launched_pid is not None:
             manifest = jobs.update_job_if_nonterminal(self.logs_dir, job_id, runner_pid=launched_pid)[0]
         return manifest, True
