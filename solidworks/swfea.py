@@ -276,7 +276,7 @@ def _material(body, mat):
 
 
 _SIDECAR_EXTS = frozenset({
-    '.cwr', '.ste', '.elf', '.gen', '.lcd', '.eff', '.cnt', '.lds',
+    '.bmc', '.cwr', '.ste', '.elf', '.gen', '.lcd', '.eff', '.cnt', '.lds',
     '.bdf', '.bd2', '.ida', '.stg', '.dsp', '.mas', '.out', '.gsz', '.log',
 })
 _PROTECTED_EXTS = frozenset({
@@ -284,43 +284,94 @@ _PROTECTED_EXTS = frozenset({
 })
 
 
-def cleanup_study_sidecars(folder, part_stem, study_tag):
-    """Remove SolidWorks Simulation sidecar and solver-macro files for one study from folder.
+def _is_study_sidecar_name(p, prefix, benchmark):
+    """True when Path p matches one study's Simulation sidecar naming without matching protected files."""
+    name_l = p.name.lower()
+    ext_l = p.suffix.lower()
+    if name_l == 'runs.log' or ext_l in _PROTECTED_EXTS:
+        return False
+    return name_l == benchmark or (p.stem.lower() == prefix and ext_l in _SIDECAR_EXTS)
 
-    Scoped strictly to `<part_stem>-<study_tag>` sidecar extensions, `<part_stem>-<study_tag>-BenchMark-Solver.txt`,
-    and `solver_<study_tag>.{swb,log}`. Never touches source CAD files, `.npz`/`.json` outputs, `runs.log`, symlinks,
-    or other studies' files. Returns the number of files deleted.
+
+def _snapshot_sidecars(folder, part_stem, study_tag):
+    """Return lowercased names of matching sidecars already present before a study runs, or None if unreadable."""
+    if not folder or not part_stem or not study_tag:
+        return None
+    try:
+        root = Path(folder)
+        if not root.is_dir():
+            return None
+        entries = list(root.iterdir())
+    except OSError:
+        return None
+    prefix = f'{part_stem}-{study_tag}'.lower()
+    benchmark = f'{part_stem}-{study_tag}-benchmark-solver.txt'.lower()
+    existing = set()
+    for p in entries:
+        if _is_study_sidecar_name(p, prefix, benchmark):
+            existing.add(p.name.lower())
+    return existing
+
+
+def cleanup_study_sidecars(folder, part_stem, study_tag, *, preexisting=None):
+    """Remove SolidWorks Simulation sidecar files for one study from folder.
+
+    Scoped strictly to `<part_stem>-<study_tag>` sidecar extensions and `<part_stem>-<study_tag>-BenchMark-Solver.txt`.
+    When `preexisting` is given (lowercased filenames observed before the study was created), any file in that set is
+    preserved so colliding `<part>-<tag>` names from another model/study are never deleted. Never touches source CAD
+    files, `.npz`/`.json` outputs, `runs.log`, or symlinks. Returns the number of files deleted.
     """
     if not folder or not part_stem or not study_tag:
         return 0
-    root = Path(folder)
-    if not root.is_dir():
-        return 0
-    prefix = f'{part_stem}-{study_tag}'.lower()
-    benchmark = f'{part_stem}-{study_tag}-benchmark-solver.txt'.lower()
-    macros = {f'solver_{study_tag}.swb'.lower(), f'solver_{study_tag}.log'.lower()}
-    removed = 0
     try:
+        root = Path(folder)
+        if not root.is_dir():
+            return 0
         entries = list(root.iterdir())
     except OSError:
         return 0
+    prefix = f'{part_stem}-{study_tag}'.lower()
+    benchmark = f'{part_stem}-{study_tag}-benchmark-solver.txt'.lower()
+    skip = {str(n).lower() for n in preexisting} if preexisting is not None else set()
+    removed = 0
     for p in entries:
         try:
             if p.is_symlink() or not p.is_file():
                 continue
         except OSError:
             continue
-        name_l = p.name.lower()
-        ext_l = p.suffix.lower()
-        if name_l == 'runs.log' or ext_l in _PROTECTED_EXTS:
+        if p.name.lower() in skip:
             continue
-        if name_l in macros or name_l == benchmark or (p.stem.lower() == prefix and ext_l in _SIDECAR_EXTS):
+        if _is_study_sidecar_name(p, prefix, benchmark):
             try:
                 p.unlink()
                 removed += 1
             except OSError:
                 pass
     return removed
+
+
+def _vba_str(text):
+    """Encode text as an ASCII-only VBA string expression, escaping quotes, controls, and non-ASCII via ChrW()."""
+    parts = []
+    buf = []
+    for ch in str(text):
+        code = ord(ch)
+        if 32 <= code <= 126 and ch != '"':
+            buf.append(ch)
+        else:
+            if buf:
+                parts.append('"' + ''.join(buf) + '"')
+                buf.clear()
+            raw = ch.encode('utf-16-le')
+            for i in range(0, len(raw), 2):
+                unit = int.from_bytes(raw[i:i + 2], 'little')
+                if unit > 32767:
+                    unit -= 65536
+                parts.append(f'ChrW({unit})')
+    if buf:
+        parts.append('"' + ''.join(buf) + '"')
+    return ' & '.join(parts) if parts else '""'
 
 
 def solver_macro(j, d, study, solver, folder=None):
@@ -332,22 +383,22 @@ def solver_macro(j, d, study, solver, folder=None):
     for those faces then fails with "Memory is locked" (measured 2026-11-12).
     Measured on SolidWorks 2026 SP0: asking for 1 (direct sparse) reads back as 7 (Intel direct sparse), and the
     benchmark log beside the model then names "Intel Direct Sparse".
-    When folder is None (the default), the macro and log are staged in a local %TEMP% directory and deleted in finally
-    so neither leaks onto shared host folders. Explicit folders are also cleaned in finally.
+    Always stages the macro and log inside a private per-invocation temporary directory (under local %TEMP% by default,
+    or under `folder` when explicitly supplied) and removes that staging directory in finally so pre-existing files and
+    symlinks are never overwritten or deleted.
     """
     _save_as_is(d)
-    tmp_ctx = (tempfile.TemporaryDirectory(prefix='swfea_macro_', ignore_cleanup_errors=True)
-               if folder is None else contextlib.nullcontext(folder))
-    with tmp_ctx as workdir:
+    parent = str(Path(folder)) if folder is not None else None
+    with tempfile.TemporaryDirectory(prefix='swfea_macro_', dir=parent, ignore_cleanup_errors=True) as workdir:
         work_path = Path(workdir)
-        mlog, mac = work_path / f'solver_{study}.log', work_path / f'solver_{study}.swb'
+        mlog, mac = work_path / 'solver.log', work_path / 'solver.swb'
         try:
             mac.write_text('\n'.join([
                 'Dim swApp As Object', 'Sub main()', 'On Error Resume Next', 'Set swApp = Application.SldWorks',
-                f'Open "{mlog}" For Output As #1',
+                f'Open {_vba_str(mlog)} For Output As #1',
                 'Set cwa = swApp.GetAddInObject("SldWorks.Simulation")', 'Set cw = cwa.CosmosWorks',
                 'Set sm = cw.ActiveDoc.StudyManager',
-                'For i = 0 To sm.StudyCount - 1', 'Set s = sm.GetStudy(i)', f'If s.Name = "{study}" Then',
+                'For i = 0 To sm.StudyCount - 1', 'Set s = sm.GetStudy(i)', f'If s.Name = {_vba_str(study)} Then',
                 'Set so = s.StaticStudyOptions', 'Print #1, "before "; so.SolverType', 'Err.Clear',
                 f'so.SolverType = {int(solver)}', 'Print #1, "set err "; Err.Number; " "; Err.Description',
                 'Print #1, "after "; s.StaticStudyOptions.SolverType', 'End If', 'Next i', 'Close #1', 'End Sub', '']), encoding='ascii')
@@ -679,17 +730,21 @@ def static(j, d, name, material, fixtures, loads, el, ctrl=(), contacts=(), mate
     sm = doc.StudyManager
     err = L()
     tag = re.sub(r'[^A-Za-z0-9_ -]', '_', name)[:24]     # a dot in a study name fails with error 2 (2026-11-13)
-    st = sm.CreateNewStudy3(tag, 0, 0, err)            # 0 static, 0 solid mesh
-    if st is None or err.value:
-        raise Failed(f'study not created ({err.value}); a study of the same name already in the model?')
     try:
         doc_path_str = str(d.GetPathName or '')
     except Exception:      # noqa: BLE001
         doc_path_str = ''
     doc_path = Path(doc_path_str) if doc_path_str else None
+    preexisting = (_snapshot_sidecars(doc_path.parent, doc_path.stem, tag)
+                   if (doc_path is not None and doc_path.name) else None)
+    st = sm.CreateNewStudy3(tag, 0, 0, err)            # 0 static, 0 solid mesh
+    if st is None or err.value:
+        raise Failed(f'study not created ({err.value}); a study of the same name already in the model?')
     should_keep = bool(keep_study or os.environ.get('SWFEA_KEEP') == '1')
     temps = []
     study_deleted = False
+    study_saved_in_doc = False
+    saved_without_study = False
     succeeded = False
     try:
         comp = st.SolidManager.GetComponentAt(0, L())
@@ -814,6 +869,7 @@ def static(j, d, name, material, fixtures, loads, el, ctrl=(), contacts=(), mate
                               'heavy-solve lock and raise max_nodes, or solve with SOLVER_FFEPLUS, whose limit is '
                               f'{node_limit(SOLVER_FFEPLUS)} (playbook/05-fea.md)')
         if solver is not None:
+            study_saved_in_doc = True                  # solver_macro saves the model before running the macro
             log(f'{name}: solver macro:', solver_macro(j, d, tag, solver).replace('\n', ' | '))
         stop, seen = threading.Event(), []
         watch = threading.Thread(target=_solver_dialogs, args=(j.inst.pid, stop, seen), daemon=True)
@@ -918,16 +974,25 @@ def static(j, d, name, material, fixtures, loads, el, ctrl=(), contacts=(), mate
             # error 24, the solver stopping while it loads its input (selftest beam then loads, 2026-11-12). Saved, it does not.
             if succeeded:
                 _save_as_is(d)
+                saved_without_study = study_deleted
             elif study_deleted:
                 try:
                     _save_as_is(d)
+                    saved_without_study = True
                 except Exception:      # noqa: BLE001 - never mask the original solve/setup error
                     pass
         finally:
-            if not should_keep and doc_path is not None and doc_path.name:
-                removed = cleanup_study_sidecars(doc_path.parent, doc_path.stem, tag)
-                if removed:
-                    log(f'{name}: cleaned {removed} simulation sidecar file(s)')
+            can_clean_sidecars = saved_without_study or (not study_saved_in_doc and not succeeded)
+            if not should_keep and doc_path is not None and doc_path.name and preexisting is not None:
+                if can_clean_sidecars:
+                    try:
+                        removed = cleanup_study_sidecars(doc_path.parent, doc_path.stem, tag, preexisting=preexisting)
+                        if removed:
+                            log(f'{name}: cleaned {removed} simulation sidecar file(s)')
+                    except Exception as ex:      # noqa: BLE001 - never mask the original solve/setup error
+                        log(f'{name}: sidecar cleanup skipped ({str(ex)[:80]})')
+                else:
+                    log(f'{name}: sidecar cleanup skipped because study may remain saved in {doc_path.name}')
     r = Result(name, el, pos, s, fixed_pts, loaded_pts, disp, reaction, nodes, elements, time.time() - t0, applied)
     r.extra, r.excessive = extra, excessive
     return r
