@@ -113,7 +113,13 @@ def crashes(since: float) -> list[dict] | None:
           "[pscustomobject]@{when=$_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=$_.Id; "
           "text=(($_.Message -split \"`r?`n\")[0..3] -join ' ')} }; ConvertTo-Json @($e) -Compress")
     try:
-        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=120, check=False)
+        kwargs: dict[str, object] = {"capture_output": True, "text": True, "timeout": 120, "check": False}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps],
+            **kwargs,
+        )
         return json.loads(out.stdout or "[]") if out.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None

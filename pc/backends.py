@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,6 +44,26 @@ class BackendError(RuntimeError):
     def __init__(self, message: str, *, exit_code: int = EXIT_ERROR):
         super().__init__(message)
         self.exit_code = exit_code
+
+
+def _read_valid_pid(pid_file: Path) -> int | None:
+    """Read a positive ASCII integer PID (<= 10 digits) from an atomically published PID file."""
+    if not pid_file.is_file():
+        return None
+    try:
+        raw = pid_file.read_bytes()
+    except OSError:
+        return None
+    if len(raw) > 32:
+        return None
+    try:
+        txt = raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return None
+    if not txt or len(txt) > 10 or not txt.isdigit():
+        return None
+    val = int(txt)
+    return val if val > 0 else None
 
 
 class _RejectRedirects(urllib.request.HTTPRedirectHandler):
@@ -167,7 +188,8 @@ class LocalBackend:
             "close_fds": True,
         }
         if os.name == "nt":
-            kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            kwargs["creationflags"] = no_win | subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             kwargs["start_new_session"] = True
 
@@ -375,21 +397,80 @@ class ParallelsBackend:
         guest_job_dir = jobs.to_guest_path(str(jobs.job_dir(self.logs_dir, job_id)), share_drive=self.share_drive)
         guest_runner = f"{guest_repo}\\pc\\job_runner.py"
 
-        # Spawn job_runner.py detached in the logged-in user session via cmd.exe (fast, no CLIXML, never Session 0).
-        cmd_line = f'python "{guest_runner}" --detach --job-dir "{guest_job_dir}" --logs-dir "{guest_logs_dir}"'
-        res = vm._prlctl("exec", self.vm_name, "--current-user", "cmd.exe", "/c", cmd_line, check=False)
-        if res.returncode != 0:
+        # Spawn job_runner.py detached in the logged-in user session via System32 wscript.exe (GUI subsystem: zero
+        # Windows Terminal popups, always on system PATH unlike user-installed pythonw, and WshShell.Run expands user
+        # PATH with SW_HIDE=0), falling back to cmd.exe only if wscript fails and no runner claimed the job.
+        jdir = jobs.job_dir(self.logs_dir, job_id)
+        pid_file = jdir / "runner_detach.pid"
+        runner_lock = jdir / ".runner.lock"
+        vbs_file = jdir / "launch.vbs"
+        vbs_args = f'""{guest_runner}"" --detach --job-dir ""{guest_job_dir}"" --logs-dir ""{guest_logs_dir}""'
+        try:
+            vbs_file.write_text(
+                "On Error Resume Next\n"
+                'Set sh = CreateObject("WScript.Shell")\n'
+                f'rc = sh.Run("pythonw {vbs_args}", 0, True)\n'
+                "If Err.Number <> 0 Or rc <> 0 Then\n"
+                "  Err.Clear\n"
+                f'  sh.Run "python {vbs_args}", 0, True\n'
+                "End If\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
             try:
-                (jobs.job_dir(self.logs_dir, job_id) / ".lease_token").unlink(missing_ok=True)
+                (jdir / ".lease_token").unlink(missing_ok=True)
+            except OSError:
+                pass
+            err = f"failed to write guest launcher script: {exc}"
+            jobs.update_job(self.logs_dir, job_id, status="failed", error=err)
+            raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {err}", exit_code=EXIT_UNAVAILABLE) from None
+
+        guest_vbs = f"{guest_job_dir}\\launch.vbs"
+        res = vm._prlctl(
+            "exec",
+            self.vm_name,
+            "--current-user",
+            "wscript.exe",
+            "//B",
+            "//NoLogo",
+            guest_vbs,
+            check=False,
+        )
+        launched_pid: int | None = _read_valid_pid(pid_file)
+        if res.returncode == 0 and launched_pid is None and not runner_lock.is_file():
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                launched_pid = _read_valid_pid(pid_file)
+                if launched_pid is not None or runner_lock.is_file():
+                    break
+                time.sleep(0.1)
+        # Re-check acknowledgment markers regardless of wscript exit code before falling back to cmd.exe.
+        if launched_pid is None:
+            launched_pid = _read_valid_pid(pid_file)
+        runner_started = launched_pid is not None or runner_lock.is_file()
+        if not runner_started:
+            cmd_line = f'python "{guest_runner}" --detach --job-dir "{guest_job_dir}" --logs-dir "{guest_logs_dir}"'
+            res = vm._prlctl("exec", self.vm_name, "--current-user", "cmd.exe", "/c", cmd_line, check=False)
+            launched_pid = _read_valid_pid(pid_file)
+            runner_started = launched_pid is not None or runner_lock.is_file()
+        if res.returncode != 0 and not runner_started:
+            try:
+                (jdir / ".lease_token").unlink(missing_ok=True)
             except OSError:
                 pass
             err = (res.stderr or res.stdout or f"prlctl exit {res.returncode}").strip()
-            jobs.update_job(self.logs_dir, job_id, status="failed", error=f"failed to launch guest runner: {err}")
+            jobs.update_job_if_nonterminal(self.logs_dir, job_id, status="failed", error=f"failed to launch guest runner: {err}")
             raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {err}", exit_code=EXIT_UNAVAILABLE)
 
-        pid_line = (res.stdout or "").strip().splitlines()
-        if pid_line and pid_line[-1].strip().isdigit():
-            manifest = jobs.update_job(self.logs_dir, job_id, runner_pid=int(pid_line[-1].strip()))
+        if launched_pid is None:
+            launched_pid = _read_valid_pid(pid_file)
+        if launched_pid is None and not runner_lock.is_file():
+            pid_line = (res.stdout or "").strip().splitlines()
+            cand = pid_line[-1].strip() if pid_line else ""
+            if cand.isascii() and cand.isdigit() and len(cand) <= 10 and int(cand) > 0:
+                launched_pid = int(cand)
+        if launched_pid is not None:
+            manifest = jobs.update_job_if_nonterminal(self.logs_dir, job_id, runner_pid=launched_pid)[0]
         return manifest, True
 
     def get_job(self, job_id: str) -> dict[str, Any]:

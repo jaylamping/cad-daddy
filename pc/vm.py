@@ -659,7 +659,7 @@ def vm_info(vm_name: str) -> dict[str, Any]:
 def _ps_encoded(script: str) -> list[str]:
     """Encode a PowerShell script as UTF-16LE base64 so prlctl exec never mangles quotes or spaces."""
     enc = base64.b64encode(script.encode("utf-16le")).decode("ascii")
-    return ["powershell.exe", "-NoProfile", "-EncodedCommand", enc]
+    return ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", enc]
 
 
 def wait_guest_ready(vm_name: str, share_path: str = "Z:\\", timeout_s: float = 120.0) -> bool:
