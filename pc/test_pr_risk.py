@@ -84,6 +84,8 @@ def test_high_risk_paths_and_self_modification_are_always_blocked():
         "RULES.md",
         "CLAUDE.md",
         "pyproject.toml",
+        "pytest.toml",
+        ".pytest.toml",
         "pytest.ini",
         "pc/conftest.py",
         "pc/server.py",
@@ -165,10 +167,31 @@ def test_sensitive_diff_hunks_untested_code_renames_and_collection_rules():
     assert ren_sec["tier"] == "high"
     assert any("validate_script_path" in r for r in ren_sec["reasons"])
 
-    # Editing non-test code with only an uncollected or ignored-subdir test file escalates to high
+    # Content-preserving rename from production code to test/doc (empty patch!) MUST still be high risk
+    pure_ren = cpr.classify_diff(
+        [_ns("pc/test_moved.py", status="R", old_path="pc/vm.py")],
+        [_num("pc/test_moved.py", 0, 0, old_path="pc/vm.py")],
+        patch_text="",
+    )
+    assert pure_ren["tier"] == "high"
+    assert any("renames production code" in r for r in pure_ren["reasons"])
+
+    # Editing non-test code with only uncollected or norecursedirs test files escalates to high
     fake_test = cpr.classify_diff(
-        [_ns("pc/friction.py"), _ns("misc/test_fake.py"), _ns("pc/_wip/test_ignored.py")],
-        [_num("pc/friction.py", 5, 2), _num("misc/test_fake.py", 10, 0), _num("pc/_wip/test_ignored.py", 10, 0)],
+        [
+            _ns("pc/friction.py"),
+            _ns("misc/test_fake.py"),
+            _ns("pc/_wip/test_ignored.py"),
+            _ns("pc/CVS/test_cvs.py"),
+            _ns("pc/foo.egg/test_egg.py"),
+        ],
+        [
+            _num("pc/friction.py", 5, 2),
+            _num("misc/test_fake.py", 10, 0),
+            _num("pc/_wip/test_ignored.py", 10, 0),
+            _num("pc/CVS/test_cvs.py", 10, 0),
+            _num("pc/foo.egg/test_egg.py", 10, 0),
+        ],
     )
     assert fake_test["tier"] == "high"
     assert any("without adding/updating collected unit tests" in r for r in fake_test["reasons"])

@@ -37,6 +37,8 @@ HIGH_RISK_EXACT = frozenset(
         "AGENTS.md",
         "RULES.md",
         "pyproject.toml",
+        "pytest.toml",
+        ".pytest.toml",
         "pytest.ini",
         ".pytest.ini",
         "tox.ini",
@@ -48,9 +50,14 @@ HIGH_RISK_EXACT = frozenset(
     }
 )
 
-HIGH_RISK_BASENAMES = frozenset({"conftest.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg"})
+HIGH_RISK_BASENAMES = frozenset(
+    {"conftest.py", "pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg"}
+)
 
-IGNORED_TEST_DIR_SEGMENTS = frozenset({"__pycache__", "build", "dist", "node_modules", "venv", ".venv", "_wip"})
+# Matches pytest default norecursedirs plus repo-local scratch/cache dirs.
+IGNORED_TEST_DIR_SEGMENTS = frozenset(
+    {"__pycache__", "build", "CVS", "dist", "node_modules", "venv", ".venv", "{arch}", "_darcs", "_wip"}
+)
 
 HIGH_RISK_PREFIXES = (
     ".github/",
@@ -107,9 +114,9 @@ def is_collected_test_file(path: str) -> bool:
     if not any(p.startswith(prefix) for prefix in COLLECTED_TEST_ROOTS):
         return False
     parts = p.split("/")
-    # Exclude hidden/underscore/ignored subdirectories that pytest skips or does not collect reliably
+    # Exclude hidden/underscore/egg/norecursedirs subdirectories that pytest skips by default
     for seg in parts[1:-1]:
-        if seg.startswith((".", "_")) or seg in IGNORED_TEST_DIR_SEGMENTS:
+        if seg.startswith((".", "_")) or seg.endswith(".egg") or seg in IGNORED_TEST_DIR_SEGMENTS:
             return False
     name = parts[-1]
     return (name.startswith("test_") or name.endswith("_test.py")) and name.endswith(".py")
@@ -322,6 +329,8 @@ def classify_diff(
 
         old_is_test = is_collected_test_file(old_p)
         new_is_test = is_collected_test_file(p)
+        if status == "R" and _is_scannable_code(old_p) and (new_is_test or is_doc_only_file(p)):
+            high_reasons.append(f"renames production code `{old_p}` into test/doc path `{p}`")
         if status == "D" and old_is_test:
             deleted_test_files.append(old_p)
         elif old_is_test and not new_is_test:

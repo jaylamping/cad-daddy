@@ -63,22 +63,19 @@ Shepherd a `cad-daddy` pull request through deterministic GitHub Actions CI, an 
 
 3. **Bounded fix loop (max 2 rounds, trusted same-repo branches only):**
    - If CI failed OR reviewer returned `CHANGES_REQUESTED` with any `blocker`/`major` finding:
-     - Check out the PR branch in a clean isolated git worktree (never disturbing `/Users/joseph/code/cad-daddy` if it is on another branch or dirty).
-     - Fix the CI failure / review findings cleanly, run `uv run --no-project --with pytest --with numpy --with scipy --with psutil pytest -q` and trusted `origin/main` `python3 -I "$WORKDIR/check_attribution.py" --repo /Users/joseph/code/cad-daddy range "${MERGE_BASE}..HEAD"`, commit, push (no force-push), and remove the temporary worktree.
-     - Wait for CI on the new `<head_sha>`, re-run the trusted risk classifier on the new merge-base diff, and launch a **new** `delegate_task` reviewer to verify the updated `<head_sha>`.
+     - Check out the PR branch in a clean isolated git worktree `$FIX_WT` (never disturbing `/Users/joseph/code/cad-daddy` if it is on another branch or dirty).
+     - Fix the CI failure / review findings cleanly, run `uv run --no-project --with pytest --with numpy --with scipy --with psutil pytest -q`, commit in `$FIX_WT`, capture `NEW_SHA="$(git -C "$FIX_WT" rev-parse HEAD)"`, then run trusted `origin/main` `python3 -I "$WORKDIR/check_attribution.py" --repo "$FIX_WT" range "${MERGE_BASE}..${NEW_SHA}"` **after committing and before pushing**; push (no force-push), and remove `$FIX_WT`.
+     - Wait for CI on `${NEW_SHA}`, re-run the trusted risk classifier on the new merge-base diff, and launch a **new** `delegate_task` reviewer to verify `${NEW_SHA}`.
    - If still not clean after 2 fix rounds, stop and escalate to human review.
 
-4. **Severity-gated merge decision (revalidate immediately before merge):**
-   - Re-fetch `gh pr view <num> --json baseRefName,baseRefOid,headRefOid,mergeable,labels,statusCheckRollup` and confirm:
-     - `baseRefName == "main"`, `baseRefOid == <reviewed_base_sha>`, `headRefOid == <reviewed_head_sha>` (if any changed, restart verification).
-     - Neither `risk:needs-human` nor `review:needs-human` is present in `labels`.
+4. **Severity-gated merge decision:**
    - **Auto-merge ONLY if ALL 6 gates pass on the exact current `<head_sha>`:**
      1. Every GitHub Actions check on `<head_sha>` is `SUCCESS`.
      2. Trusted `origin/main` `classify_pr_risk.py --max-tier medium` returned `auto_merge_eligible == true` (`low` or `medium`).
      3. Independent cross-model reviewer returned `APPROVE` on `<head_sha>` with zero unresolved `blocker`/`major` findings and `risk_override != high`.
      4. `mergeable == MERGEABLE` and no `risk:needs-human` / `review:needs-human` hold label is active.
      5. Trusted `origin/main` `check_attribution.py --repo /Users/joseph/code/cad-daddy` passed on commit range and PR body.
-     6. Post a concise PR comment summarizing CI results, risk tier, and review checks (no AI attribution markers), run `gh pr ready <num>` if draft, and merge with head pinning:
+     6. Post a concise PR comment summarizing CI results, risk tier, and review checks (no AI attribution markers), run `gh pr ready <num>` if draft, **then immediately revalidate** `gh pr view <num> --json baseRefName,baseRefOid,headRefOid,mergeable,labels,statusCheckRollup` to confirm `baseRefName == "main"`, `baseRefOid == <reviewed_base_sha>`, `headRefOid == <reviewed_head_sha>`, `mergeable == MERGEABLE`, and no `risk:needs-human`/`review:needs-human` label appeared (if any changed, abort and restart verification), and merge immediately with head pinning:
         ```bash
         gh pr merge <num> --squash --delete-branch --match-head-commit <head_sha>
         ```

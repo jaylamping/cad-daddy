@@ -53,6 +53,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          EXPECTED_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           TIER: ${{ steps.risk.outputs.tier }}
           ELIGIBLE: ${{ steps.risk.outputs.eligible }}
         run: |
@@ -69,10 +71,24 @@ jobs:
           ensure_label "risk:needs-human" "d93f0b" "Deterministic risk gate requires human review"
 
           # Manage only deterministic risk labels; never clear reviewer escalation (`review:needs-human`).
-          for old in risk:low risk:medium risk:high risk:needs-human; do
-            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "$old" >/dev/null 2>&1 || true
-          done
-          gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --add-label "risk:${TIER}"
           if [ "$ELIGIBLE" != "true" ]; then
-            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --add-label "risk:needs-human"
+            # Preserve or apply risk:needs-human first so cancellation/API failure never drops an active hold.
+            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --add-label "risk:${TIER}" --add-label "risk:needs-human"
+            for old in risk:low risk:medium risk:high; do
+              [ "$old" = "risk:${TIER}" ] && continue
+              gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "$old" >/dev/null 2>&1 || true
+            done
+          else
+            # Reconfirm current PR base/head SHAs before clearing risk:needs-human.
+            LIVE_BASE="$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json baseRefOid -q .baseRefOid)"
+            LIVE_HEAD="$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json headRefOid -q .headRefOid)"
+            if [ "$LIVE_BASE" != "$EXPECTED_BASE_SHA" ] || [ "$LIVE_HEAD" != "$EXPECTED_HEAD_SHA" ]; then
+              echo "PR base/head moved during classification; leaving labels for next run." >&2
+              exit 0
+            fi
+            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --add-label "risk:${TIER}"
+            for old in risk:low risk:medium risk:high risk:needs-human; do
+              [ "$old" = "risk:${TIER}" ] && continue
+              gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "$old" >/dev/null 2>&1 || true
+            done
           fi
