@@ -47,18 +47,23 @@ class BackendError(RuntimeError):
 
 
 def _read_valid_pid(pid_file: Path) -> int | None:
-    """Read a positive ASCII integer PID from an atomically published PID file, or None if missing/invalid."""
+    """Read a positive ASCII integer PID (<= 10 digits) from an atomically published PID file."""
     if not pid_file.is_file():
         return None
     try:
-        txt = pid_file.read_text(encoding="utf-8", errors="ignore").strip()
+        raw = pid_file.read_bytes()
     except OSError:
         return None
-    if txt.isascii() and txt.isdigit():
-        val = int(txt)
-        if val > 0:
-            return val
-    return None
+    if len(raw) > 32:
+        return None
+    try:
+        txt = raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return None
+    if not txt or len(txt) > 10 or not txt.isdigit():
+        return None
+    val = int(txt)
+    return val if val > 0 else None
 
 
 class _RejectRedirects(urllib.request.HTTPRedirectHandler):
@@ -462,14 +467,10 @@ class ParallelsBackend:
         if launched_pid is None and not runner_lock.is_file():
             pid_line = (res.stdout or "").strip().splitlines()
             cand = pid_line[-1].strip() if pid_line else ""
-            if cand.isascii() and cand.isdigit() and int(cand) > 0:
+            if cand.isascii() and cand.isdigit() and len(cand) <= 10 and int(cand) > 0:
                 launched_pid = int(cand)
         if launched_pid is not None:
-            cur = jobs.read_job(self.logs_dir, job_id, reconcile_lost=False) or manifest
-            if cur.get("runner_pid") is None:
-                manifest = jobs.update_job(self.logs_dir, job_id, runner_pid=launched_pid)
-            else:
-                manifest = cur
+            manifest = jobs.update_job_if_nonterminal(self.logs_dir, job_id, runner_pid=launched_pid)[0]
         return manifest, True
 
     def get_job(self, job_id: str) -> dict[str, Any]:

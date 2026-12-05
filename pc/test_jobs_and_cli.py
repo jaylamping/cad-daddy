@@ -339,10 +339,13 @@ def test_windows_python_helpers_and_parallels_pythonw_launch(tmp_path: Path, mon
     assert calls[1][3] == "cmd.exe"
     assert mf2["runner_pid"] == 5353
 
-    # _read_valid_pid rejects invalid UTF-8, Unicode superscript digits ('²'), zero, and garbage
+    # _read_valid_pid rejects invalid UTF-8/embedded non-ASCII, Unicode digits ('²'), oversized strings, zero, and garbage
     bad_utf8 = tmp_path / "bad_utf8.pid"
-    bad_utf8.write_bytes(b"\xff\xfe\n")
+    bad_utf8.write_bytes(b"70\xff01\n")
     assert backends._read_valid_pid(bad_utf8) is None
+    bad_huge = tmp_path / "bad_huge.pid"
+    bad_huge.write_text("9" * 4301 + "\n", encoding="utf-8")
+    assert backends._read_valid_pid(bad_huge) is None
     bad_uni = tmp_path / "bad_uni.pid"
     bad_uni.write_text("²\n", encoding="utf-8")
     assert backends._read_valid_pid(bad_uni) is None

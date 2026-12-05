@@ -500,12 +500,7 @@ def main(argv: list[str] | None = None) -> int:
     ldir = Path(args.logs_dir) if args.logs_dir else (jdir.parent.parent if jdir.parent.name == "jobs" else logs_dir_from_config())
     if args.detach:
         pid = spawn_detached(jdir, ldir)
-        # Only publish a provisional detach PID if no winning runner has claimed the slot yet.
-        if not (jdir / ".runner.lock").exists() and not (jdir / "runner_detach.pid").exists():
-            try:
-                _write_pid_atomic(jdir / "runner_detach.pid", pid)
-            except OSError:
-                pass
+        # Only the winning runner inside run_job() publishes runner_detach.pid after claiming .runner.lock.
         if sys.stdout is not None:
             print(pid, flush=True)
         return 0
