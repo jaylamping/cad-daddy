@@ -291,9 +291,10 @@ def test_parallels_propagates_allowed_roots_and_records_launch_failure_event(tmp
     cfg = config.load_config(include_user=False)
     be = backends.ParallelsBackend(cfg)
 
-    # Simulate host $HOME == tmp_path so to_guest_path translates sibling_repo -> Z:\roark-wt-left-arm
+    # Simulate host $HOME == tmp_path on POSIX (on Windows, native C:\... paths are preserved by to_guest_path)
     orig_to_guest = jobs.to_guest_path
     monkeypatch.setattr(jobs, "to_guest_path", lambda p, **kw: orig_to_guest(p, host_home=tmp_path, **kw))
+    expected_guest_root = orig_to_guest(str(sibling_repo.resolve()), host_home=tmp_path, share_drive=be.share_drive).rstrip("\\")
     monkeypatch.setattr(vm, "vm_info", lambda name: {"state": "running", "name": name})
 
     # 1. Launch failure marks finished_at, emits job_failed (stage=launch), and keeps request_id retryable
@@ -315,14 +316,14 @@ def test_parallels_propagates_allowed_roots_and_records_launch_failure_event(tmp
     assert exc.value.exit_code == backends.EXIT_UNAVAILABLE
     assert len(seen_cmds) == 2
     assert seen_cmds[0][3] == "wscript.exe"
-    assert seen_cmds[1][3] == "cmd.exe"
+    assert seen_cmds[1][3:6] == ("cmd.exe", "/v:off", "/c")
     cmd_line = seen_cmds[1][-1]
-    assert '--allowed-root "Z:\\roark-wt-left-arm"' in cmd_line
+    assert f'--allowed-root "{expected_guest_root}"' in cmd_line
 
     failed_jobs = jobs.list_jobs(logs_dir, limit=5)
     assert len(failed_jobs) == 1
-    vbs_text = (jobs.job_dir(logs_dir, failed_jobs[0]["job_id"]) / "launch.vbs").read_text(encoding="utf-8")
-    assert '--allowed-root ""Z:\\roark-wt-left-arm""' in vbs_text
+    vbs_text = (jobs.job_dir(logs_dir, failed_jobs[0]["job_id"]) / "launch.vbs").read_text(encoding="utf-16")
+    assert f'--allowed-root ""{expected_guest_root}""' in vbs_text
     assert failed_jobs[0]["status"] == "failed"
     assert failed_jobs[0]["started_at"] is None
     assert failed_jobs[0]["finished_at"] is not None
@@ -330,6 +331,52 @@ def test_parallels_propagates_allowed_roots_and_records_launch_failure_event(tmp
     launch_fails = [e for e in events if e["event"] == "job_failed" and e["job_id"] == failed_jobs[0]["job_id"]]
     assert len(launch_fails) == 1
     assert launch_fails[0]["stage"] == "launch"
+
+    # 1b. Launcher OSError and exit-0 fallback without PID/lock BOTH mark failed + emit job_failed (never stranded)
+    before_ids = {p.name for p in (logs_dir / "jobs").iterdir() if p.is_dir()}
+    monkeypatch.setattr(vm, "_prlctl", lambda *a, **kw: (_ for _ in ()).throw(OSError("prlctl vanished")))
+    with pytest.raises(backends.BackendError, match="prlctl vanished"):
+        be.submit_job(script=str(script), cwd=str(sibling_repo), lease_id="audit-test", owner_token=lease["owner_token"])
+    oserr_id = next(iter({p.name for p in (logs_dir / "jobs").iterdir() if p.is_dir()} - before_ids))
+    oserr_mf = jobs.read_job(logs_dir, oserr_id)
+    assert oserr_mf["status"] == "failed" and oserr_mf["finished_at"] is not None
+    assert not (jobs.job_dir(logs_dir, oserr_id) / ".lease_token").exists()
+
+    before_ids = {p.name for p in (logs_dir / "jobs").iterdir() if p.is_dir()}
+    monkeypatch.setattr(backends.time, "sleep", lambda _: None)
+    orig_mono = backends.time.monotonic
+    ticks = iter([0.0, 10.0, 20.0])
+    monkeypatch.setattr(backends.time, "monotonic", lambda: next(ticks, 30.0))
+    monkeypatch.setattr(vm, "_prlctl", lambda *a, **kw: subprocess.CompletedProcess(list(a), 0, stdout="", stderr=""))
+    with pytest.raises(backends.BackendError, match="without reporting a PID or claiming the job"):
+        be.submit_job(script=str(script), cwd=str(sibling_repo), lease_id="audit-test", owner_token=lease["owner_token"])
+    monkeypatch.setattr(backends.time, "monotonic", orig_mono)
+    nopid_id = next(iter({p.name for p in (logs_dir / "jobs").iterdir() if p.is_dir()} - before_ids))
+    nopid_mf = jobs.read_job(logs_dir, nopid_id)
+    assert nopid_mf["status"] == "failed" and nopid_mf["finished_at"] is not None
+    assert not (jobs.job_dir(logs_dir, nopid_id) / ".lease_token").exists()
+
+    # 1c. Folder containing '%' is preserved (never silently dropped) and bypasses cmd.exe in fallback
+    pct_repo = tmp_path / "arm_100%_test"
+    pct_script = pct_repo / "run.py"
+    pct_repo.mkdir()
+    pct_script.write_text("print(1)\n", encoding="utf-8")
+    monkeypatch.setenv("CAD_ALLOWED_SCRIPT_ROOTS", str(pct_repo))
+    be_pct = backends.ParallelsBackend(config.load_config(include_user=False))
+    pct_calls: list[tuple[str, ...]] = []
+
+    def pct_prlctl(*args: str, **kw):
+        pct_calls.append(args)
+        if args[3] == "wscript.exe":
+            return subprocess.CompletedProcess(list(args), 1, stdout="", stderr="wscript fail")
+        return subprocess.CompletedProcess(list(args), 0, stdout="4545\n", stderr="")
+
+    monkeypatch.setattr(vm, "_prlctl", pct_prlctl)
+    mf_pct, _ = be_pct.submit_job(script=str(pct_script), cwd=str(pct_repo), lease_id="audit-test", owner_token=lease["owner_token"])
+    assert mf_pct["runner_pid"] == 4545
+    assert pct_calls[1][3] == "python"
+    assert any("100%" in a for a in pct_calls[1])
+    monkeypatch.setenv("CAD_ALLOWED_SCRIPT_ROOTS", str(sibling_repo))
 
     # 2. Retrying the same request_id succeeds cleanly after a pre-start launch failure
     seen_before = {p.name for p in (logs_dir / "jobs").iterdir() if p.is_dir()}
