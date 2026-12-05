@@ -29,56 +29,92 @@ jobs:
       - name: Run unit tests
         run: uv run --no-project --with pytest --with numpy --with scipy --with psutil pytest -q
 
-  risk-gate:
+  risk-classify:
     name: risk classification
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      pull-requests: write
+    outputs:
+      tier: ${{ steps.risk.outputs.tier }}
+      eligible: ${{ steps.risk.outputs.eligible }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Classify PR risk (using trusted base classifier when present)
+      - name: Classify PR risk (base-trusted, isolated Python, fail-closed)
         id: risk
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          CLASSIFIER="$(mktemp)"
+          WORKDIR="$(mktemp -d)"
+          MERGE_BASE="$(git merge-base "$BASE_SHA" "$HEAD_SHA")"
           if git cat-file -e "${BASE_SHA}:scripts/classify_pr_risk.py" 2>/dev/null; then
-            git show "${BASE_SHA}:scripts/classify_pr_risk.py" > "$CLASSIFIER"
+            git show "${BASE_SHA}:scripts/classify_pr_risk.py" > "${WORKDIR}/classify_pr_risk.py"
+            (
+              cd "$WORKDIR"
+              python3 -I "${WORKDIR}/classify_pr_risk.py" \
+                --repo "$GITHUB_WORKSPACE" \
+                --range "${MERGE_BASE}..${HEAD_SHA}" \
+                --max-tier medium \
+                --json > "${WORKDIR}/risk.json"
+              python3 -I "${WORKDIR}/classify_pr_risk.py" \
+                --repo "$GITHUB_WORKSPACE" \
+                --range "${MERGE_BASE}..${HEAD_SHA}" \
+                --max-tier medium \
+                --markdown >> "$GITHUB_STEP_SUMMARY"
+              cat "${WORKDIR}/risk.json"
+              TIER="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["tier"])' "${WORKDIR}/risk.json")"
+              ELIGIBLE="$(python3 -I -c 'import json, sys; print(str(json.load(open(sys.argv[1]))["auto_merge_eligible"]).lower())' "${WORKDIR}/risk.json")"
+              echo "tier=${TIER}" >> "$GITHUB_OUTPUT"
+              echo "eligible=${ELIGIBLE}" >> "$GITHUB_OUTPUT"
+            )
           else
-            cp scripts/classify_pr_risk.py "$CLASSIFIER"
+            # Fail closed when base does not yet contain the trusted classifier (bootstrap PR).
+            cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          ## PR Risk Classification: `HIGH`
+
+          - **Auto-merge policy (`max_tier=medium`):** HUMAN REVIEW REQUIRED
+          - **Reason:** Base commit does not yet contain `scripts/classify_pr_risk.py`; failing closed without executing PR-controlled classifier code.
+          EOF
+            echo "tier=high" >> "$GITHUB_OUTPUT"
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
           fi
-          python3 "$CLASSIFIER" --repo . --range "${BASE_SHA}..${HEAD_SHA}" --max-tier medium --json > risk.json
-          python3 "$CLASSIFIER" --repo . --range "${BASE_SHA}..${HEAD_SHA}" --max-tier medium --markdown >> "$GITHUB_STEP_SUMMARY"
-          cat risk.json
-          TIER="$(python3 -c 'import json; print(json.load(open("risk.json"))["tier"])')"
-          ELIGIBLE="$(python3 -c 'import json; print(str(json.load(open("risk.json"))["auto_merge_eligible"]).lower())')"
-          echo "tier=${TIER}" >> "$GITHUB_OUTPUT"
-          echo "eligible=${ELIGIBLE}" >> "$GITHUB_OUTPUT"
-      - name: Sync risk labels on PR
-        if: github.event.pull_request.head.repo.full_name == github.repository
+
+  risk-label:
+    name: sync risk labels
+    needs: risk-classify
+    if: github.event_name == 'pull_request' && needs.risk-classify.result == 'success' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Sync deterministic risk labels (without PR checkout)
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          TIER: ${{ steps.risk.outputs.tier }}
-          ELIGIBLE: ${{ steps.risk.outputs.eligible }}
+          TIER: ${{ needs.risk-classify.outputs.tier }}
+          ELIGIBLE: ${{ needs.risk-classify.outputs.eligible }}
         run: |
+          case "$TIER" in
+            low|medium|high) ;;
+            *) echo "Unexpected tier: $TIER" >&2; exit 1 ;;
+          esac
           ensure_label() {
-            gh label create "$1" --color "$2" --description "$3" --force >/dev/null 2>&1 || true
+            gh label create "$1" --repo "$GH_REPO" --color "$2" --description "$3" --force >/dev/null 2>&1 || true
           }
           ensure_label "risk:low" "0e8a16" "Deterministic risk tier: low (auto-merge eligible)"
           ensure_label "risk:medium" "fbca04" "Deterministic risk tier: medium (auto-merge eligible after CI + cross-model review)"
           ensure_label "risk:high" "b60205" "Deterministic risk tier: high (human review required)"
-          ensure_label "needs-human" "d93f0b" "Requires human review before merge"
+          ensure_label "risk:needs-human" "d93f0b" "Deterministic risk gate requires human review"
 
-          for old in risk:low risk:medium risk:high needs-human; do
-            gh pr edit "$PR_NUMBER" --remove-label "$old" >/dev/null 2>&1 || true
+          # Manage only deterministic risk labels; never clear reviewer escalation (`review:needs-human`).
+          for old in risk:low risk:medium risk:high risk:needs-human; do
+            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "$old" >/dev/null 2>&1 || true
           done
-          gh pr edit "$PR_NUMBER" --add-label "risk:${TIER}"
+          gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --add-label "risk:${TIER}"
           if [ "$ELIGIBLE" != "true" ]; then
-            gh pr edit "$PR_NUMBER" --add-label "needs-human"
+            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --add-label "risk:needs-human"
           fi

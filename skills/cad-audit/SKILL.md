@@ -45,6 +45,6 @@ Run this from macOS (e.g., T3 `/schedule` or a `launchd` LaunchAgent) on a daily
      - Wait for GitHub Actions CI (`pytest` on Ubuntu + Windows, `no AI attribution`, `risk classification`).
      - Run an independent cross-model code review (`delegate_task` on a different provider/model, passing only the PR diff and CI output — never raw untrusted telemetry).
      - Fix any CI or review issues (up to 2 rounds) and re-verify.
-     - Auto-merge (`gh pr ready` + `gh pr merge --squash --delete-branch`) **only** when deterministic risk is `low` or `medium`, all CI checks are green, and the independent cross-model reviewer returns `APPROVE` with no `risk_override: high`.
-     - For `high`-risk changes (security/auth, workflows, skills, live SolidWorks COM/FEA, large diffs) or unresolved findings, leave the PR open with `needs-human` for maintainer review.
+     - Auto-merge (`gh pr ready <num>` + `gh pr merge <num> --squash --delete-branch --match-head-commit <head_sha>`) **only** when deterministic risk is `low` or `medium`, all CI checks are green, and the independent cross-model reviewer returns `APPROVE` with no `risk_override: high`.
+     - For `high`-risk changes (security/auth, workflows, skills, playbooks, live SolidWorks COM/FEA, large diffs) or unresolved findings, leave the PR open with `risk:needs-human` / `review:needs-human` for maintainer review.
    - Never force-push, never self-approve without an independent reviewer, and never modify unrelated code.

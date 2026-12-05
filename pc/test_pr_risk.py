@@ -17,8 +17,8 @@ def _ns(path: str, status: str = "M", old_path: str | None = None) -> dict[str, 
     return {"status": status, "old_path": old_path or path, "path": path}
 
 
-def _num(path: str, add: int = 10, delete: int = 2, binary: bool = False) -> dict[str, object]:
-    return {"path": path, "additions": add, "deletions": delete, "binary": binary}
+def _num(path: str, add: int = 10, delete: int = 2, binary: bool = False, old_path: str | None = None) -> dict[str, object]:
+    return {"old_path": old_path or path, "path": path, "additions": add, "deletions": delete, "binary": binary}
 
 
 def test_test_only_and_doc_only_changes_are_low():
@@ -31,15 +31,15 @@ def test_test_only_and_doc_only_changes_are_low():
     assert res_tests["labels_to_add"] == ["risk:low"]
 
     res_docs = cpr.classify_diff(
-        [_ns("docs/guide.md"), _ns("playbook/03-modelling.md")],
-        [_num("docs/guide.md", 30, 5), _num("playbook/03-modelling.md", 10, 2)],
+        [_ns("docs/guide.md"), _ns("README.md")],
+        [_num("docs/guide.md", 30, 5), _num("README.md", 10, 2)],
     )
     assert res_docs["tier"] == "low"
     assert res_docs["auto_merge_eligible"] is True
 
 
 def test_bounded_pc_fix_with_tests_is_low_or_medium():
-    # Small fix (<= 120 lines, <= 4 files) with tests -> low
+    # Small fix (<= 120 lines, <= 4 files) with collected tests -> low
     small = cpr.classify_diff(
         [_ns("pc/vm.py"), _ns("pc/test_vm.py")],
         [_num("pc/vm.py", 15, 4), _num("pc/test_vm.py", 35, 0)],
@@ -48,7 +48,7 @@ def test_bounded_pc_fix_with_tests_is_low_or_medium():
     assert small["tier"] == "low"
     assert small["auto_merge_eligible"] is True
 
-    # Larger bounded fix (> 120 lines, <= 350 lines) with tests -> medium
+    # Larger bounded fix (> 120 lines, <= 350 lines) with collected tests -> medium
     med = cpr.classify_diff(
         [_ns("pc/backends.py"), _ns("pc/job_runner.py"), _ns("pc/test_jobs_and_cli.py")],
         [_num("pc/backends.py", 80, 10), _num("pc/job_runner.py", 40, 10), _num("pc/test_jobs_and_cli.py", 90, 0)],
@@ -66,16 +66,24 @@ def test_bounded_pc_fix_with_tests_is_low_or_medium():
     )
     assert med_strict["tier"] == "medium"
     assert med_strict["auto_merge_eligible"] is False
-    assert "needs-human" in med_strict["labels_to_add"]
+    assert "risk:needs-human" in med_strict["labels_to_add"]
 
 
 def test_high_risk_paths_and_self_modification_are_always_blocked():
     for path in (
         ".github/workflows/ci.yml",
+        ".github/test_bypass.py",
+        ".claude/settings.json",
         "scripts/classify_pr_risk.py",
         "scripts/check_attribution.py",
+        "scripts/test_helper.py",
+        "skill/SKILL.md",
         "skills/cad-audit/SKILL.md",
+        "skills/test_bypass.py",
+        "playbook/03-modelling.md",
+        "RULES.md",
         "CLAUDE.md",
+        "pyproject.toml",
         "pc/server.py",
         "pc/tunnel.py",
         "pc/reviews.py",
@@ -89,9 +97,9 @@ def test_high_risk_paths_and_self_modification_are_always_blocked():
         )
         assert res["tier"] == "high", f"expected {path} to be high risk"
         assert res["auto_merge_eligible"] is False
-        assert "needs-human" in res["labels_to_add"]
+        assert "risk:needs-human" in res["labels_to_add"]
 
-    # Unit tests inside solidworks/ remain low risk
+    # Collected unit tests inside solidworks/ remain low risk
     sw_test = cpr.classify_diff(
         [_ns("solidworks/test_sw_instance.py")],
         [_num("solidworks/test_sw_instance.py", 20, 2)],
@@ -100,9 +108,11 @@ def test_high_risk_paths_and_self_modification_are_always_blocked():
     assert sw_test["auto_merge_eligible"] is True
 
 
-def test_sensitive_diff_hunks_untested_code_renames_and_size_escalate_to_high():
+def test_sensitive_diff_hunks_untested_code_renames_and_collection_rules():
     # Editing allowed_script_roots inside pc/config.py escalates to high even with tests
     patch_sec = (
+        "diff --git a/pc/config.py b/pc/config.py\n"
+        "--- a/pc/config.py\n"
         "+++ b/pc/config.py\n"
         "@@ -213,5 +213,6 @@ def allowed_script_roots_from_config(cfg):\n"
         "+    if cwd.parent != cwd:\n"
@@ -115,26 +125,43 @@ def test_sensitive_diff_hunks_untested_code_renames_and_size_escalate_to_high():
     assert sec["tier"] == "high"
     assert any("allowed_script_roots" in r for r in sec["reasons"])
 
-    # Editing non-test code without any test file escalates to high
-    untested = cpr.classify_diff(
-        [_ns("pc/friction.py")],
-        [_num("pc/friction.py", 5, 2)],
+    # Whole-file deletion containing a sensitive marker is still caught (+++ /dev/null)
+    patch_del = (
+        "diff --git a/pc/guard.py b/pc/guard.py\n"
+        "--- a/pc/guard.py\n"
+        "+++ /dev/null\n"
+        "@@ -1,2 +0,0 @@\n"
+        "-def check(p):\n"
+        "-    return validate_script_path(p)\n"
     )
-    assert untested["tier"] == "high"
-    assert any("without adding/updating unit tests" in r for r in untested["reasons"])
+    del_sec = cpr.classify_diff(
+        [_ns("pc/guard.py", status="D"), _ns("pc/test_vm.py")],
+        [_num("pc/guard.py", 0, 2), _num("pc/test_vm.py", 2, 0)],
+        patch_text=patch_del,
+    )
+    assert del_sec["tier"] == "high"
+    assert any("validate_script_path" in r for r in del_sec["reasons"])
 
-    # Deleting a test file escalates to high
-    del_test = cpr.classify_diff(
-        [_ns("pc/test_old.py", status="D")],
-        [_num("pc/test_old.py", 0, 15)],
+    # Editing non-test code with only an uncollected test file (outside pc/, solidworks/) escalates to high
+    fake_test = cpr.classify_diff(
+        [_ns("pc/friction.py"), _ns("misc/test_fake.py")],
+        [_num("pc/friction.py", 5, 2), _num("misc/test_fake.py", 10, 0)],
     )
-    assert del_test["tier"] == "high"
-    assert any("deletes test file" in r for r in del_test["reasons"])
+    assert fake_test["tier"] == "high"
+    assert any("without adding/updating collected unit tests" in r for r in fake_test["reasons"])
+
+    # Renaming a collected test out of pytest collection escalates to high
+    decollect = cpr.classify_diff(
+        [_ns("pc/helper_renamed.py", status="R", old_path="pc/test_old.py")],
+        [_num("pc/helper_renamed.py", 1, 1, old_path="pc/test_old.py")],
+    )
+    assert decollect["tier"] == "high"
+    assert any("de-collects test file" in r for r in decollect["reasons"])
 
     # Renaming a high-risk file cannot evade detection
     renamed = cpr.classify_diff(
         [_ns("pc/moved_server.py", status="R", old_path="pc/server.py"), _ns("pc/test_vm.py")],
-        [_num("pc/moved_server.py", 1, 1), _num("pc/test_vm.py", 5, 0)],
+        [_num("pc/moved_server.py", 1, 1, old_path="pc/server.py"), _num("pc/test_vm.py", 5, 0)],
     )
     assert renamed["tier"] == "high"
 
@@ -155,7 +182,7 @@ def test_sensitive_diff_hunks_untested_code_renames_and_size_escalate_to_high():
     assert any("binary" in r for r in binary["reasons"])
 
 
-def test_classify_git_range_end_to_end(tmp_path: Path):
+def test_classify_git_range_end_to_end_including_quoted_paths_and_deletions(tmp_path: Path):
     def git(*args: str) -> str:
         return subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True, text=True).stdout
 
@@ -164,21 +191,43 @@ def test_classify_git_range_end_to_end(tmp_path: Path):
     git("config", "user.email", "test@example.com")
     (tmp_path / "pc").mkdir()
     (tmp_path / "pc" / "helper.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
-    (tmp_path / "pc" / "test_helper.py").write_text("def test_add():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+    (tmp_path / "pc" / "test_helper.py").write_text(
+        "import helper\n\ndef test_add():\n    assert helper.add(1, 1) == 2\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pc" / "guard.py").write_text(
+        "def check(p):\n    return validate_script_path(p)\n",
+        encoding="utf-8",
+    )
     git("add", ".")
     git("commit", "-m", "base")
     base = git("rev-parse", "HEAD").strip()
 
+    # 1. Small fix + collected test calling the changed helper -> low & eligible
     (tmp_path / "pc" / "helper.py").write_text("def add(a, b):\n    return int(a) + int(b)\n", encoding="utf-8")
     (tmp_path / "pc" / "test_helper.py").write_text(
-        "def test_add():\n    assert 1 + 1 == 2\n\ndef test_add_str():\n    assert 2 + 2 == 4\n",
+        "import helper\n\ndef test_add():\n    assert helper.add(1, 1) == 2\n\n"
+        "def test_add_str():\n    assert helper.add('2', '3') == 5\n",
         encoding="utf-8",
     )
     git("add", ".")
     git("commit", "-m", "fix helper with test")
-    head = git("rev-parse", "HEAD").strip()
+    head_ok = git("rev-parse", "HEAD").strip()
 
-    res = cpr.classify_git_range(tmp_path, f"{base}..{head}", max_tier="medium")
-    assert res["tier"] == "low"
-    assert res["auto_merge_eligible"] is True
-    assert json.loads(json.dumps(res))["stats"]["files_changed"] == 2
+    res_ok = cpr.classify_git_range(tmp_path, f"{base}..{head_ok}", max_tier="medium")
+    assert res_ok["tier"] == "low"
+    assert res_ok["auto_merge_eligible"] is True
+    assert json.loads(json.dumps(res_ok))["stats"]["files_changed"] == 2
+
+    # 2. Quoted/non-ASCII path under high-risk area + whole-file sensitive deletion -> high
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github" / "café workflow.yml").write_text("name: x\n", encoding="utf-8")
+    (tmp_path / "pc" / "guard.py").unlink()
+    git("add", "-A")
+    git("commit", "-m", "touch quoted high-risk path and delete guard")
+    head_hi = git("rev-parse", "HEAD").strip()
+
+    res_hi = cpr.classify_git_range(tmp_path, f"{head_ok}..{head_hi}", max_tier="medium")
+    assert res_hi["tier"] == "high"
+    assert any(".github/café workflow.yml" in r for r in res_hi["reasons"])
+    assert any("validate_script_path" in r for r in res_hi["reasons"])
