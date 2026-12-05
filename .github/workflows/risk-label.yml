@@ -1,0 +1,94 @@
+# Trusted label sync for deterministic PR risk tiers.
+# Runs from the default branch's workflow definition (`pull_request_target`) and NEVER checks out PR code.
+name: risk-label
+
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: risk-label-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  label:
+    name: sync risk labels
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout trusted default branch only
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+      - name: Fetch PR refs without checkout and classify with isolated Python
+        id: risk
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          git fetch --no-tags origin "$BASE_SHA" "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr/head"
+          MERGE_BASE="$(git merge-base "$BASE_SHA" "$HEAD_SHA")"
+          WORKDIR="$(mktemp -d)"
+          cp scripts/classify_pr_risk.py "${WORKDIR}/classify_pr_risk.py"
+          (
+            cd "$WORKDIR"
+            python3 -I "${WORKDIR}/classify_pr_risk.py" \
+              --repo "$GITHUB_WORKSPACE" \
+              --range "${MERGE_BASE}..${HEAD_SHA}" \
+              --max-tier medium \
+              --json > "${WORKDIR}/risk.json"
+            cat "${WORKDIR}/risk.json"
+            TIER="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["tier"])' "${WORKDIR}/risk.json")"
+            ELIGIBLE="$(python3 -I -c 'import json, sys; print(str(json.load(open(sys.argv[1]))["auto_merge_eligible"]).lower())' "${WORKDIR}/risk.json")"
+            echo "tier=${TIER}" >> "$GITHUB_OUTPUT"
+            echo "eligible=${ELIGIBLE}" >> "$GITHUB_OUTPUT"
+          )
+      - name: Sync deterministic risk labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EXPECTED_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TIER: ${{ steps.risk.outputs.tier }}
+          ELIGIBLE: ${{ steps.risk.outputs.eligible }}
+        run: |
+          case "$TIER" in
+            low|medium|high) ;;
+            *) echo "Unexpected tier: $TIER" >&2; exit 1 ;;
+          esac
+          ensure_label() {
+            gh label create "$1" --repo "$GH_REPO" --color "$2" --description "$3" --force >/dev/null 2>&1 || true
+          }
+          ensure_label "risk:low" "0e8a16" "Deterministic risk tier: low (auto-merge eligible)"
+          ensure_label "risk:medium" "fbca04" "Deterministic risk tier: medium (auto-merge eligible after CI + cross-model review)"
+          ensure_label "risk:high" "b60205" "Deterministic risk tier: high (human review required)"
+          ensure_label "risk:needs-human" "d93f0b" "Deterministic risk gate requires human review"
+
+          # Manage only deterministic risk labels; never clear reviewer escalation (`review:needs-human`).
+          if [ "$ELIGIBLE" != "true" ]; then
+            # Preserve or apply risk:needs-human first so cancellation/API failure never drops an active hold.
+            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --add-label "risk:${TIER}" --add-label "risk:needs-human"
+            for old in risk:low risk:medium risk:high; do
+              [ "$old" = "risk:${TIER}" ] && continue
+              gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "$old" >/dev/null 2>&1 || true
+            done
+          else
+            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --add-label "risk:${TIER}"
+            for old in risk:low risk:medium risk:high; do
+              [ "$old" = "risk:${TIER}" ] && continue
+              gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "$old" >/dev/null 2>&1 || true
+            done
+            # Atomically fetch current base/head in one request immediately before clearing risk:needs-human.
+            LIVE_REFS="$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json baseRefOid,headRefOid -q '"\(.baseRefOid) \(.headRefOid)"')"
+            if [ "$LIVE_REFS" != "${EXPECTED_BASE_SHA} ${EXPECTED_HEAD_SHA}" ]; then
+              echo "PR base/head moved during classification; keeping risk:needs-human for next run." >&2
+              exit 0
+            fi
+            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "risk:needs-human" >/dev/null 2>&1 || true
+          fi

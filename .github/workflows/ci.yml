@@ -1,0 +1,75 @@
+name: ci
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    name: pytest (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Run unit tests
+        run: uv run --no-project --with pytest --with numpy --with scipy --with psutil pytest -q
+
+  risk-classify:
+    name: risk classification
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Classify PR risk (base-trusted, isolated Python, fail-closed)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          WORKDIR="$(mktemp -d)"
+          MERGE_BASE="$(git merge-base "$BASE_SHA" "$HEAD_SHA")"
+          git fetch --no-tags --depth=1 origin "refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}" 2>/dev/null || true
+          TRUSTED_REF="refs/remotes/origin/${DEFAULT_BRANCH}"
+          if git cat-file -e "${TRUSTED_REF}:scripts/classify_pr_risk.py" 2>/dev/null; then
+            git show "${TRUSTED_REF}:scripts/classify_pr_risk.py" > "${WORKDIR}/classify_pr_risk.py"
+            (
+              cd "$WORKDIR"
+              python3 -I "${WORKDIR}/classify_pr_risk.py" \
+                --repo "$GITHUB_WORKSPACE" \
+                --range "${MERGE_BASE}..${HEAD_SHA}" \
+                --max-tier medium \
+                --json
+              python3 -I "${WORKDIR}/classify_pr_risk.py" \
+                --repo "$GITHUB_WORKSPACE" \
+                --range "${MERGE_BASE}..${HEAD_SHA}" \
+                --max-tier medium \
+                --markdown >> "$GITHUB_STEP_SUMMARY"
+            )
+          else
+            # Fail closed when default branch does not yet contain the trusted classifier.
+            cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          ## PR Risk Classification: `HIGH`
+
+          - **Auto-merge policy (`max_tier=medium`):** HUMAN REVIEW REQUIRED
+          - **Reason:** Default branch does not yet contain `scripts/classify_pr_risk.py`; failing closed without executing PR-controlled classifier code.
+          EOF
+          fi
