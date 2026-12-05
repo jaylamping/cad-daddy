@@ -313,12 +313,16 @@ def test_parallels_propagates_allowed_roots_and_records_launch_failure_event(tmp
             owner_token=lease["owner_token"],
         )
     assert exc.value.exit_code == backends.EXIT_UNAVAILABLE
-    assert len(seen_cmds) == 1
-    cmd_line = seen_cmds[0][-1]
+    assert len(seen_cmds) == 2
+    assert seen_cmds[0][3] == "wscript.exe"
+    assert seen_cmds[1][3] == "cmd.exe"
+    cmd_line = seen_cmds[1][-1]
     assert '--allowed-root "Z:\\roark-wt-left-arm"' in cmd_line
 
     failed_jobs = jobs.list_jobs(logs_dir, limit=5)
     assert len(failed_jobs) == 1
+    vbs_text = (jobs.job_dir(logs_dir, failed_jobs[0]["job_id"]) / "launch.vbs").read_text(encoding="utf-8")
+    assert '--allowed-root ""Z:\\roark-wt-left-arm""' in vbs_text
     assert failed_jobs[0]["status"] == "failed"
     assert failed_jobs[0]["started_at"] is None
     assert failed_jobs[0]["finished_at"] is not None
@@ -328,11 +332,14 @@ def test_parallels_propagates_allowed_roots_and_records_launch_failure_event(tmp
     assert launch_fails[0]["stage"] == "launch"
 
     # 2. Retrying the same request_id succeeds cleanly after a pre-start launch failure
-    monkeypatch.setattr(
-        vm,
-        "_prlctl",
-        lambda *args, **kw: subprocess.CompletedProcess(list(args), 0, stdout="7777\n", stderr=""),
-    )
+    seen_before = {p.name for p in (logs_dir / "jobs").iterdir() if p.is_dir()}
+
+    def ok_wscript(*args: str, **kw):
+        new_jdirs = [p for p in (logs_dir / "jobs").iterdir() if p.is_dir() and p.name not in seen_before]
+        (new_jdirs[0] / "runner_detach.pid").write_text("7777\n", encoding="utf-8")
+        return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+
+    monkeypatch.setattr(vm, "_prlctl", ok_wscript)
     mf2, created2 = be.submit_job(
         script=str(script),
         cwd=str(sibling_repo),
@@ -363,3 +370,222 @@ def test_parallels_propagates_allowed_roots_and_records_launch_failure_event(tmp
     bad_done = jobs.read_job(logs_dir, mf_bad["job_id"])
     assert bad_done["status"] == "failed"
     assert "outside allowed script roots" in bad_done["error"]
+
+
+def test_windows_python_helpers_and_parallels_pythonw_launch(tmp_path: Path, monkeypatch):
+    import subprocess
+    import job_runner
+
+    py_dir = tmp_path / "py"
+    py_dir.mkdir()
+    py_exe = py_dir / "python.exe"
+    pyw_exe = py_dir / "pythonw.exe"
+    py_exe.write_bytes(b"")
+    pyw_exe.write_bytes(b"")
+
+    assert job_runner._windows_python_for_detached(str(py_exe), _is_nt=True) == str(pyw_exe)
+    assert job_runner._windows_console_python(str(pyw_exe), _is_nt=True) == str(py_exe)
+    assert job_runner._windows_console_python(str(py_exe), _is_nt=True) == str(py_exe)
+
+    # ParallelsBackend.submit_job should prefer System32 wscript.exe (writing launch.vbs & reading runner_detach.pid)
+    # and fall back to cmd.exe when wscript fails.
+    logs_dir = tmp_path / "logs"
+    scratch_dir = tmp_path / "scratch"
+    leases_dir = tmp_path / "leases"
+    script = tmp_path / "demo.py"
+    script.write_text("print(1)\n", encoding="utf-8")
+    monkeypatch.setenv("CAD_LOGS_DIR", str(logs_dir))
+    monkeypatch.setenv("CAD_SCRATCH_DIR", str(scratch_dir))
+    monkeypatch.setenv("CAD_VM_LEASES_DIR", str(leases_dir))
+    monkeypatch.setenv("CAD_ALLOWED_SCRIPT_ROOTS", str(tmp_path))
+
+    lease = vm.acquire_lease(leases_dir, "test-pw", thread_id="t-pw", harness="t3-code", ttl_s=600)
+    cfg = config.load_config(include_user=False)
+    be = backends.ParallelsBackend(cfg)
+    calls: list[tuple[str, ...]] = []
+
+    def fake_prlctl(*args: str, check: bool = True, capture: bool = True):
+        calls.append(args)
+        if args[3] == "wscript.exe":
+            jdirs = sorted((logs_dir / "jobs").iterdir())
+            assert (jdirs[-1] / "launch.vbs").is_file()
+            (jdirs[-1] / "runner_detach.pid").write_text("4242\n", encoding="utf-8")
+            return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(list(args), 0, stdout="9999\n", stderr="")
+
+    monkeypatch.setattr(vm, "vm_info", lambda name: {"state": "running", "name": name})
+    monkeypatch.setattr(vm, "_prlctl", fake_prlctl)
+    monkeypatch.setattr(jobs, "to_guest_path", lambda p, share_drive="Z:": r"Z:\mapped\\" + Path(p).name)
+
+    mf, created = be.submit_job(script=str(script), lease_id="test-pw", owner_token=lease["owner_token"])
+    assert created is True
+    assert len(calls) == 1
+    assert calls[0][3] == "wscript.exe"
+    assert mf["runner_pid"] == 4242
+
+    # Fallback to cmd.exe when wscript.exe returns non-zero
+    calls.clear()
+
+    def fake_prlctl_fallback(*args: str, check: bool = True, capture: bool = True):
+        calls.append(args)
+        if args[3] == "wscript.exe":
+            return subprocess.CompletedProcess(list(args), 1, stdout="", stderr="not found")
+        return subprocess.CompletedProcess(list(args), 0, stdout="5353\n", stderr="")
+
+    monkeypatch.setattr(vm, "_prlctl", fake_prlctl_fallback)
+    mf2, created2 = be.submit_job(script=str(script), lease_id="test-pw", owner_token=lease["owner_token"])
+    assert created2 is True
+    assert len(calls) == 2
+    assert calls[0][3] == "wscript.exe"
+    assert calls[1][3] == "cmd.exe"
+    assert mf2["runner_pid"] == 5353
+
+    # _read_valid_pid rejects invalid UTF-8/embedded non-ASCII, Unicode digits ('²'), oversized strings, zero, and garbage
+    bad_utf8 = tmp_path / "bad_utf8.pid"
+    bad_utf8.write_bytes(b"70\xff01\n")
+    assert backends._read_valid_pid(bad_utf8) is None
+    bad_huge = tmp_path / "bad_huge.pid"
+    bad_huge.write_text("9" * 4301 + "\n", encoding="utf-8")
+    assert backends._read_valid_pid(bad_huge) is None
+    bad_uni = tmp_path / "bad_uni.pid"
+    bad_uni.write_text("²\n", encoding="utf-8")
+    assert backends._read_valid_pid(bad_uni) is None
+    bad_zero = tmp_path / "bad_zero.pid"
+    bad_zero.write_text("0\n", encoding="utf-8")
+    assert backends._read_valid_pid(bad_zero) is None
+
+    # Empty/non-numeric runner_detach.pid is NOT accepted as acknowledgment and falls back cleanly
+    calls.clear()
+    seen_before = {p.name for p in (logs_dir / "jobs").iterdir() if p.is_dir()}
+
+    def fake_prlctl_corrupt_pid(*args: str, check: bool = True, capture: bool = True):
+        calls.append(args)
+        if args[3] == "wscript.exe":
+            new_jdirs = [p for p in (logs_dir / "jobs").iterdir() if p.is_dir() and p.name not in seen_before]
+            (new_jdirs[0] / "runner_detach.pid").write_bytes(b"\xff\xb2\n")
+            return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(list(args), 0, stdout="6464\n", stderr="")
+
+    monkeypatch.setattr(vm, "_prlctl", fake_prlctl_corrupt_pid)
+    monkeypatch.setattr(backends.time, "sleep", lambda _: None)
+    orig_mono = backends.time.monotonic
+    # Allow at least one polling iteration inside the while loop before timing out
+    ticks = iter([0.0, 1.0, 10.0])
+    monkeypatch.setattr(backends.time, "monotonic", lambda: next(ticks, 30.0))
+    mf3, _ = be.submit_job(script=str(script), lease_id="test-pw", owner_token=lease["owner_token"])
+    monkeypatch.setattr(backends.time, "monotonic", orig_mono)
+    assert len(calls) == 2
+    assert mf3["runner_pid"] == 6464
+
+    # Even if wscript.exe returns non-zero, if .runner.lock already exists, skip cmd.exe fallback and keep job running
+    calls.clear()
+    seen_before = {p.name for p in (logs_dir / "jobs").iterdir() if p.is_dir()}
+
+    def fake_prlctl_already_claimed(*args: str, check: bool = True, capture: bool = True):
+        calls.append(args)
+        new_jdirs = [p for p in (logs_dir / "jobs").iterdir() if p.is_dir() and p.name not in seen_before]
+        (new_jdirs[0] / ".runner.lock").write_text("7001\n", encoding="utf-8")
+        (new_jdirs[0] / "runner_detach.pid").write_text("7001\n", encoding="utf-8")
+        return subprocess.CompletedProcess(list(args), 1, stdout="", stderr="wscript timeout")
+
+    monkeypatch.setattr(vm, "_prlctl", fake_prlctl_already_claimed)
+    mf4, _ = be.submit_job(script=str(script), lease_id="test-pw", owner_token=lease["owner_token"])
+    assert len(calls) == 1
+    assert calls[0][3] == "wscript.exe"
+    assert mf4["runner_pid"] == 7001
+    assert mf4["status"] != "failed"
+
+    # job_runner.run_job is idempotent: a second runner invocation on the same job_dir is a no-op
+    counter_file = tmp_path / "run_count.txt"
+    counter_script = tmp_path / "inc.py"
+    counter_script.write_text(
+        f"from pathlib import Path\np = Path({str(counter_file)!r})\n"
+        "p.write_text(str(int(p.read_text()) + 1 if p.exists() else 1))\n",
+        encoding="utf-8",
+    )
+    mf_once, _ = jobs.create_job(logs_dir, script=str(counter_script), backend="local")
+    jdir_once = jobs.job_dir(logs_dir, mf_once["job_id"])
+    assert job_runner.run_job(jdir_once, logs_dir) == 0
+    assert job_runner.run_job(jdir_once, logs_dir) == 0
+    assert counter_file.read_text(encoding="utf-8") == "1"
+
+    # launch.vbs write failure cleans up .lease_token and marks job failed instead of stranding it
+    orig_write_text = Path.write_text
+
+    def fail_vbs_write(self: Path, *a, **kw):
+        if self.name == "launch.vbs":
+            raise OSError("disk full")
+        return orig_write_text(self, *a, **kw)
+
+    before_ids = {p.name for p in (logs_dir / "jobs").iterdir() if p.is_dir()}
+    monkeypatch.setattr(Path, "write_text", fail_vbs_write)
+    with pytest.raises(backends.BackendError, match="failed to write guest launcher script"):
+        be.submit_job(script=str(script), lease_id="test-pw", owner_token=lease["owner_token"])
+    monkeypatch.setattr(Path, "write_text", orig_write_text)
+    after_ids = {p.name for p in (logs_dir / "jobs").iterdir() if p.is_dir()} - before_ids
+    assert len(after_ids) == 1
+    failed_id = next(iter(after_ids))
+    failed_mf = jobs.read_job(logs_dir, failed_id)
+    assert failed_mf["status"] == "failed"
+    assert not (jobs.job_dir(logs_dir, failed_id) / ".lease_token").exists()
+
+    # Windows cancel fallback kills full descendant tree when CTRL_BREAK_EVENT fails
+    killed_pids: list[int] = []
+
+    class FakeProc:
+        pid = 8888
+        returncode = 1
+
+        def send_signal(self, sig):
+            raise OSError("no console")
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+        def poll(self):
+            return 1
+
+        def wait(self, timeout=None):
+            return 1
+
+    monkeypatch.setattr(job_runner.os, "name", "nt", raising=False)
+    monkeypatch.setattr(job_runner.signal, "CTRL_BREAK_EVENT", 1, raising=False)
+    monkeypatch.setattr(job_runner, "_kill_windows_tree", lambda p: killed_pids.append(p))
+    exited, forced = job_runner._terminate_child_gracefully(FakeProc(), grace_s=0.05)
+    assert exited is True
+    assert forced is True
+    assert killed_pids == [8888]
+
+    # _kill_windows_tree escalates to taskkill for surviving descendants returned by psutil.wait_procs
+    monkeypatch.undo()
+    taskkill_cmds: list[list[str]] = []
+
+    class FakeChild:
+        pid = 9002
+
+        def kill(self):
+            pass
+
+    class FakeRoot:
+        pid = 9001
+
+        def children(self, recursive=True):
+            return [FakeChild()]
+
+        def kill(self):
+            pass
+
+    import psutil as _psutil
+
+    monkeypatch.setattr(_psutil, "Process", lambda p: FakeRoot())
+    monkeypatch.setattr(_psutil, "wait_procs", lambda targets, timeout=5.0: ([], [FakeChild()]))
+    monkeypatch.setattr(
+        job_runner.subprocess,
+        "run",
+        lambda cmd, **kw: (taskkill_cmds.append(cmd) or subprocess.CompletedProcess(cmd, 0)),
+    )
+    job_runner._kill_windows_tree(9001)
+    assert any("9002" in c for c in taskkill_cmds)

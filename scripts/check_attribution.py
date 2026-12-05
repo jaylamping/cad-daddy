@@ -57,34 +57,41 @@ def text_problems(text: str, where: str) -> list[str]:
     return out
 
 
-def git(*args: str) -> str:
-    return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout
+def git(*args: str, repo: Path = ROOT) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    ).stdout
 
 
-def check_range(rng: str) -> list[str]:
+def check_range(rng: str, repo: Path = ROOT) -> list[str]:
     out = []
-    for sha in git("rev-list", rng).split():
+    for sha in git("rev-list", rng, repo=repo).split():
         short = sha[:10]
-        ident = git("log", "-1", "--format=%an <%ae>%n%cn <%ce>", sha)
+        ident = git("log", "-1", "--format=%an <%ae>%n%cn <%ce>", sha, repo=repo)
         if BAD_IDENTITY.search(ident):
             out.append(f"commit {short}: author or committer is an AI tool identity: {' / '.join(ident.split(chr(10))[:2])}")
-        out += text_problems(git("log", "-1", "--format=%B", sha), f"commit {short}")
+        out += text_problems(git("log", "-1", "--format=%B", sha, repo=repo), f"commit {short}")
     return out
 
 
-def check_commit_msg(path: str) -> list[str]:
+def check_commit_msg(path: str, repo: Path = ROOT) -> list[str]:
     out = text_problems(Path(path).read_text(encoding="utf-8", errors="replace"), "commit message")
     for var in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
-        ident = git("var", var)
+        ident = git("var", var, repo=repo)
         if BAD_IDENTITY.search(ident):
             out.append(f"{var} is an AI tool identity: {ident.strip()}. Set git config user.name and user.email.")
     return out
 
 
-def install() -> None:
-    hook = Path(git("rev-parse", "--git-path", "hooks").strip())
+def install(repo: Path = ROOT) -> None:
+    hook = Path(git("rev-parse", "--git-path", "hooks", repo=repo).strip())
     if not hook.is_absolute():
-        hook = ROOT / hook
+        hook = repo / hook
     hook.mkdir(parents=True, exist_ok=True)
     target = hook / "commit-msg"
     if target.exists() and HOOK_MARK not in target.read_text():
@@ -96,15 +103,19 @@ def install() -> None:
 
 def main() -> None:
     args = sys.argv[1:]
+    repo = ROOT
+    if len(args) >= 2 and args[0] == "--repo":
+        repo = Path(args[1]).resolve()
+        args = args[2:]
     if args == ["install"]:
-        install()
+        install(repo=repo)
         return
     if len(args) == 2 and args[0] == "range":
-        problems = check_range(args[1])
+        problems = check_range(args[1], repo=repo)
     elif args == ["text"]:
         problems = text_problems(sys.stdin.read(), "text")
     elif len(args) == 2 and args[0] == "commit-msg":
-        problems = check_commit_msg(args[1])
+        problems = check_commit_msg(args[1], repo=repo)
     else:
         sys.exit(__doc__)
     for p in problems:

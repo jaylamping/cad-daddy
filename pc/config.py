@@ -307,11 +307,12 @@ def git_sha(repo_root: Path | None = None) -> str:
     root = REPO_ROOT if repo_root is None else repo_root
     sha = "unknown"
     try:
+        kwargs: dict[str, object] = {"text": True, "stderr": subprocess.DEVNULL, "timeout": 3}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         out = subprocess.check_output(
             ["git", "-C", str(root), "rev-parse", "--short=12", "HEAD"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=3,
+            **kwargs,
         ).strip()
         if out:
             sha = out
