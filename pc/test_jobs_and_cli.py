@@ -356,8 +356,8 @@ def test_parallels_propagates_allowed_roots_and_records_launch_failure_event(tmp
     assert nopid_mf["status"] == "failed" and nopid_mf["finished_at"] is not None
     assert not (jobs.job_dir(logs_dir, nopid_id) / ".lease_token").exists()
 
-    # 1c. Folder containing '%' is preserved (never silently dropped) and bypasses cmd.exe in fallback
-    pct_repo = tmp_path / "arm_100%_test"
+    # 1c. Folder containing paired '%TEMP%' is preserved and routed directly to python (skipping WSH & cmd.exe)
+    pct_repo = tmp_path / "arm_%TEMP%_test"
     pct_script = pct_repo / "run.py"
     pct_repo.mkdir()
     pct_script.write_text("print(1)\n", encoding="utf-8")
@@ -367,15 +367,15 @@ def test_parallels_propagates_allowed_roots_and_records_launch_failure_event(tmp
 
     def pct_prlctl(*args: str, **kw):
         pct_calls.append(args)
-        if args[3] == "wscript.exe":
-            return subprocess.CompletedProcess(list(args), 1, stdout="", stderr="wscript fail")
         return subprocess.CompletedProcess(list(args), 0, stdout="4545\n", stderr="")
 
     monkeypatch.setattr(vm, "_prlctl", pct_prlctl)
     mf_pct, _ = be_pct.submit_job(script=str(pct_script), cwd=str(pct_repo), lease_id="audit-test", owner_token=lease["owner_token"])
     assert mf_pct["runner_pid"] == 4545
-    assert pct_calls[1][3] == "python"
-    assert any("100%" in a for a in pct_calls[1])
+    assert len(pct_calls) == 1
+    assert pct_calls[0][3] == "python"
+    assert any("%TEMP%" in a for a in pct_calls[0])
+    assert not (jobs.job_dir(logs_dir, mf_pct["job_id"]) / "launch.vbs").exists()
     monkeypatch.setenv("CAD_ALLOWED_SCRIPT_ROOTS", str(sibling_repo))
 
     # 2. Retrying the same request_id succeeds cleanly after a pre-start launch failure

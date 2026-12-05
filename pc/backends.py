@@ -478,101 +478,113 @@ class ParallelsBackend:
 
         # Spawn job_runner.py detached in the logged-in user session via System32 wscript.exe (GUI subsystem: zero
         # Windows Terminal popups, always on system PATH unlike user-installed pythonw, and WshShell.Run expands user
-        # PATH with SW_HIDE=0), falling back to cmd.exe only if wscript fails and no runner claimed the job.
+        # PATH with SW_HIDE=0). Both WshShell.Run and cmd.exe expand `%NAME%`, so bypass both with direct `python`
+        # argv whenever any path contains `%`.
         pid_file = jdir / "runner_detach.pid"
         runner_lock = jdir / ".runner.lock"
-        vbs_file = jdir / "launch.vbs"
-        vbs_args = f'""{guest_runner}"" --detach --job-dir ""{guest_job_dir}"" --logs-dir ""{guest_logs_dir}""{vbs_root_flags}'
-        try:
-            # Write UTF-16 with BOM so Windows Script Host decodes non-ASCII paths cleanly.
-            vbs_file.write_text(
-                "On Error Resume Next\n"
-                'Set sh = CreateObject("WScript.Shell")\n'
-                f'rc = sh.Run("pythonw {vbs_args}", 0, True)\n'
-                "If Err.Number <> 0 Or rc <> 0 Then\n"
-                "  Err.Clear\n"
-                f'  sh.Run "python {vbs_args}", 0, True\n'
-                "End If\n",
-                encoding="utf-16",
-            )
-        except OSError as exc:
-            try:
-                (jdir / ".lease_token").unlink(missing_ok=True)
-            except OSError:
-                pass
-            err = f"failed to write guest launcher script: {exc}"
-            _fail_unstarted_job(self.logs_dir, manifest, err)
-            raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {err}", exit_code=EXIT_UNAVAILABLE) from None
+        all_paths = [guest_runner, guest_job_dir, guest_logs_dir, *guest_roots]
+        has_percent = any("%" in p for p in all_paths)
 
-        guest_vbs = f"{guest_job_dir}\\launch.vbs"
-        try:
-            res = vm._prlctl(
-                "exec",
-                self.vm_name,
-                "--current-user",
-                "wscript.exe",
-                "//B",
-                "//NoLogo",
-                guest_vbs,
-                check=False,
-            )
-        except (OSError, SystemExit) as exc:
+        launched_pid: int | None = None
+        res: subprocess.CompletedProcess[str]
+        if has_percent:
+            root_argv: list[str] = []
+            for gr in guest_roots:
+                root_argv.extend(["--allowed-root", gr])
             try:
-                (jdir / ".lease_token").unlink(missing_ok=True)
-            except OSError:
-                pass
-            err = f"failed to launch guest runner: {exc}"
-            _fail_unstarted_job(self.logs_dir, manifest, err)
-            raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {exc}", exit_code=EXIT_UNAVAILABLE) from None
+                res = vm._prlctl(
+                    "exec",
+                    self.vm_name,
+                    "--current-user",
+                    "python",
+                    guest_runner,
+                    "--detach",
+                    "--job-dir",
+                    guest_job_dir,
+                    "--logs-dir",
+                    guest_logs_dir,
+                    *root_argv,
+                    check=False,
+                )
+            except (OSError, SystemExit) as exc:
+                try:
+                    (jdir / ".lease_token").unlink(missing_ok=True)
+                except OSError:
+                    pass
+                err = f"failed to launch guest runner: {exc}"
+                _fail_unstarted_job(self.logs_dir, manifest, err)
+                raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {exc}", exit_code=EXIT_UNAVAILABLE) from None
+        else:
+            vbs_file = jdir / "launch.vbs"
+            vbs_args = f'""{guest_runner}"" --detach --job-dir ""{guest_job_dir}"" --logs-dir ""{guest_logs_dir}""{vbs_root_flags}'
+            try:
+                # Write UTF-16 with BOM so Windows Script Host decodes non-ASCII paths cleanly.
+                vbs_file.write_text(
+                    "On Error Resume Next\n"
+                    'Set sh = CreateObject("WScript.Shell")\n'
+                    f'rc = sh.Run("pythonw {vbs_args}", 0, True)\n'
+                    "If Err.Number <> 0 Or rc <> 0 Then\n"
+                    "  Err.Clear\n"
+                    f'  sh.Run "python {vbs_args}", 0, True\n'
+                    "End If\n",
+                    encoding="utf-16",
+                )
+            except OSError as exc:
+                try:
+                    (jdir / ".lease_token").unlink(missing_ok=True)
+                except OSError:
+                    pass
+                err = f"failed to write guest launcher script: {exc}"
+                _fail_unstarted_job(self.logs_dir, manifest, err)
+                raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {err}", exit_code=EXIT_UNAVAILABLE) from None
 
-        launched_pid: int | None = _read_valid_pid(pid_file)
-        if res.returncode == 0 and launched_pid is None and not runner_lock.is_file():
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                launched_pid = _read_valid_pid(pid_file)
-                if launched_pid is not None or runner_lock.is_file():
-                    break
-                time.sleep(0.1)
-        # Re-check acknowledgment markers regardless of wscript exit code before falling back.
-        if launched_pid is None:
+            guest_vbs = f"{guest_job_dir}\\launch.vbs"
+            try:
+                res = vm._prlctl(
+                    "exec",
+                    self.vm_name,
+                    "--current-user",
+                    "wscript.exe",
+                    "//B",
+                    "//NoLogo",
+                    guest_vbs,
+                    check=False,
+                )
+            except (OSError, SystemExit) as exc:
+                try:
+                    (jdir / ".lease_token").unlink(missing_ok=True)
+                except OSError:
+                    pass
+                err = f"failed to launch guest runner: {exc}"
+                _fail_unstarted_job(self.logs_dir, manifest, err)
+                raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {exc}", exit_code=EXIT_UNAVAILABLE) from None
+
             launched_pid = _read_valid_pid(pid_file)
-        runner_started = launched_pid is not None or runner_lock.is_file()
-        if not runner_started:
-            all_paths = [guest_runner, guest_job_dir, guest_logs_dir, *guest_roots]
-            try:
-                if any("%" in p for p in all_paths):
-                    # Bypass cmd.exe when any path contains '%' so environment variable expansion cannot rewrite it.
-                    root_argv: list[str] = []
-                    for gr in guest_roots:
-                        root_argv.extend(["--allowed-root", gr])
-                    res = vm._prlctl(
-                        "exec",
-                        self.vm_name,
-                        "--current-user",
-                        "python",
-                        guest_runner,
-                        "--detach",
-                        "--job-dir",
-                        guest_job_dir,
-                        "--logs-dir",
-                        guest_logs_dir,
-                        *root_argv,
-                        check=False,
-                    )
-                else:
+            if res.returncode == 0 and launched_pid is None and not runner_lock.is_file():
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    launched_pid = _read_valid_pid(pid_file)
+                    if launched_pid is not None or runner_lock.is_file():
+                        break
+                    time.sleep(0.1)
+            # Re-check acknowledgment markers regardless of wscript exit code before falling back.
+            if launched_pid is None:
+                launched_pid = _read_valid_pid(pid_file)
+            runner_started = launched_pid is not None or runner_lock.is_file()
+            if not runner_started:
+                try:
                     cmd_line = f'python "{guest_runner}" --detach --job-dir "{guest_job_dir}" --logs-dir "{guest_logs_dir}"{root_flags}'
                     res = vm._prlctl("exec", self.vm_name, "--current-user", "cmd.exe", "/v:off", "/c", cmd_line, check=False)
-            except (OSError, SystemExit) as exc:
-                if not runner_lock.is_file() and _read_valid_pid(pid_file) is None:
-                    try:
-                        (jdir / ".lease_token").unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    err = f"failed to launch guest runner: {exc}"
-                    _fail_unstarted_job(self.logs_dir, manifest, err)
-                    raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {exc}", exit_code=EXIT_UNAVAILABLE) from None
-            launched_pid = _read_valid_pid(pid_file)
-            runner_started = launched_pid is not None or runner_lock.is_file()
+                except (OSError, SystemExit) as exc:
+                    if not runner_lock.is_file() and _read_valid_pid(pid_file) is None:
+                        try:
+                            (jdir / ".lease_token").unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        err = f"failed to launch guest runner: {exc}"
+                        _fail_unstarted_job(self.logs_dir, manifest, err)
+                        raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {exc}", exit_code=EXIT_UNAVAILABLE) from None
+                launched_pid = _read_valid_pid(pid_file)
 
         if launched_pid is None:
             launched_pid = _read_valid_pid(pid_file)
