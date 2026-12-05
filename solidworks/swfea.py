@@ -22,6 +22,7 @@ import ctypes
 import math
 import os
 import re
+import tempfile
 import threading
 import time
 import warnings
@@ -274,7 +275,55 @@ def _material(body, mat):
         raise Failed(f'material not set ({rc})')
 
 
-def solver_macro(j, d, study, solver, folder):
+_SIDECAR_EXTS = frozenset({
+    '.cwr', '.ste', '.elf', '.gen', '.lcd', '.eff', '.cnt', '.lds',
+    '.bdf', '.bd2', '.ida', '.stg', '.dsp', '.mas', '.out', '.gsz', '.log',
+})
+_PROTECTED_EXTS = frozenset({
+    '.sldprt', '.sldasm', '.step', '.stp', '.stl', '.3mf', '.py', '.json', '.png', '.npz',
+})
+
+
+def cleanup_study_sidecars(folder, part_stem, study_tag):
+    """Remove SolidWorks Simulation sidecar and solver-macro files for one study from folder.
+
+    Scoped strictly to `<part_stem>-<study_tag>` sidecar extensions, `<part_stem>-<study_tag>-BenchMark-Solver.txt`,
+    and `solver_<study_tag>.{swb,log}`. Never touches source CAD files, `.npz`/`.json` outputs, `runs.log`, symlinks,
+    or other studies' files. Returns the number of files deleted.
+    """
+    if not folder or not part_stem or not study_tag:
+        return 0
+    root = Path(folder)
+    if not root.is_dir():
+        return 0
+    prefix = f'{part_stem}-{study_tag}'.lower()
+    benchmark = f'{part_stem}-{study_tag}-benchmark-solver.txt'.lower()
+    macros = {f'solver_{study_tag}.swb'.lower(), f'solver_{study_tag}.log'.lower()}
+    removed = 0
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0
+    for p in entries:
+        try:
+            if p.is_symlink() or not p.is_file():
+                continue
+        except OSError:
+            continue
+        name_l = p.name.lower()
+        ext_l = p.suffix.lower()
+        if name_l == 'runs.log' or ext_l in _PROTECTED_EXTS:
+            continue
+        if name_l in macros or name_l == benchmark or (p.stem.lower() == prefix and ext_l in _SIDECAR_EXTS):
+            try:
+                p.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def solver_macro(j, d, study, solver, folder=None):
     """Set a study's solver from inside SolidWorks with a generated Basic macro; returns the macro's own log text.
 
     Writing StaticStudyOptions from python fails ("can not be set" / "server threw an exception") and reading it back
@@ -283,24 +332,36 @@ def solver_macro(j, d, study, solver, folder):
     for those faces then fails with "Memory is locked" (measured 2026-11-12).
     Measured on SolidWorks 2026 SP0: asking for 1 (direct sparse) reads back as 7 (Intel direct sparse), and the
     benchmark log beside the model then names "Intel Direct Sparse".
+    When folder is None (the default), the macro and log are staged in a local %TEMP% directory and deleted in finally
+    so neither leaks onto shared host folders. Explicit folders are also cleaned in finally.
     """
     _save_as_is(d)
-    folder = Path(folder)
-    mlog, mac = folder / f'solver_{study}.log', folder / f'solver_{study}.swb'
-    mac.write_text('\n'.join([
-        'Dim swApp As Object', 'Sub main()', 'On Error Resume Next', 'Set swApp = Application.SldWorks',
-        f'Open "{mlog}" For Output As #1',
-        'Set cwa = swApp.GetAddInObject("SldWorks.Simulation")', 'Set cw = cwa.CosmosWorks',
-        'Set sm = cw.ActiveDoc.StudyManager',
-        'For i = 0 To sm.StudyCount - 1', 'Set s = sm.GetStudy(i)', f'If s.Name = "{study}" Then',
-        'Set so = s.StaticStudyOptions', 'Print #1, "before "; so.SolverType', 'Err.Clear',
-        f'so.SolverType = {int(solver)}', 'Print #1, "set err "; Err.Number; " "; Err.Description',
-        'Print #1, "after "; s.StaticStudyOptions.SolverType', 'End If', 'Next i', 'Close #1', 'End Sub', '']), encoding='ascii')
-    e = L()
-    j.sw.RunMacro2(str(mac), '', 'main', 1, e)
-    text = mlog.read_text(errors='ignore') if mlog.exists() else ''
-    if 'set err  0' not in text and 'set err 0' not in text:
-        raise Failed(f'solver macro did not set the solver: {text!r} (RunMacro2 error {e.value})')
+    tmp_ctx = (tempfile.TemporaryDirectory(prefix='swfea_macro_', ignore_cleanup_errors=True)
+               if folder is None else contextlib.nullcontext(folder))
+    with tmp_ctx as workdir:
+        work_path = Path(workdir)
+        mlog, mac = work_path / f'solver_{study}.log', work_path / f'solver_{study}.swb'
+        try:
+            mac.write_text('\n'.join([
+                'Dim swApp As Object', 'Sub main()', 'On Error Resume Next', 'Set swApp = Application.SldWorks',
+                f'Open "{mlog}" For Output As #1',
+                'Set cwa = swApp.GetAddInObject("SldWorks.Simulation")', 'Set cw = cwa.CosmosWorks',
+                'Set sm = cw.ActiveDoc.StudyManager',
+                'For i = 0 To sm.StudyCount - 1', 'Set s = sm.GetStudy(i)', f'If s.Name = "{study}" Then',
+                'Set so = s.StaticStudyOptions', 'Print #1, "before "; so.SolverType', 'Err.Clear',
+                f'so.SolverType = {int(solver)}', 'Print #1, "set err "; Err.Number; " "; Err.Description',
+                'Print #1, "after "; s.StaticStudyOptions.SolverType', 'End If', 'Next i', 'Close #1', 'End Sub', '']), encoding='ascii')
+            e = L()
+            j.sw.RunMacro2(str(mac), '', 'main', 1, e)
+            text = mlog.read_text(errors='ignore') if mlog.exists() else ''
+            if 'set err  0' not in text and 'set err 0' not in text:
+                raise Failed(f'solver macro did not set the solver: {text!r} (RunMacro2 error {e.value})')
+        finally:
+            for artifact in (mac, mlog):
+                try:
+                    artifact.unlink(missing_ok=True)
+                except OSError:
+                    pass
     _save_as_is(d)
     return text
 
@@ -621,221 +682,252 @@ def static(j, d, name, material, fixtures, loads, el, ctrl=(), contacts=(), mate
     st = sm.CreateNewStudy3(tag, 0, 0, err)            # 0 static, 0 solid mesh
     if st is None or err.value:
         raise Failed(f'study not created ({err.value}); a study of the same name already in the model?')
-    comp = st.SolidManager.GetComponentAt(0, L())
-    named = [(b, str(call(b, 'SolidBodyName'))) for b in (comp.GetSolidBodyAt(k, L()) for k in range(comp.SolidBodyCount))]
-    hits = {bname: [key for key in (materials or {}) if key.lower() in bname.lower()] for _, bname in named}
-    unused = sorted(set(materials or {}) - {key for hit in hits.values() for key in hit})
-    twice = {bname: hit for bname, hit in hits.items() if len(hit) > 1}
-    if unused or twice:
-        sm.DeleteStudy(tag)                        # or the corrected call cannot make a study of this name
-        if twice:
-            raise Failed(f'{name}: a body matches more than one materials key: {twice}')
-        raise Failed(f'{name}: materials keys {unused} match no body. The bodies are: {[bname for _, bname in named]}')
-    for b, bname in named:
-        mat = materials[hits[bname][0]] if hits[bname] else material
-        _material(b, mat)
-        if materials:
-            log(f'{name}: body "{bname}" is {mat["name"]}')
-    lbc = st.LoadsAndRestraintsManager
-    fixed, loaded, applied, temps = [], [], 0.0, []
-    for kind, fs in fixtures:
-        if not fs:
-            raise Failed(f'{name}: a {kind} fixture has no faces')
-        err = L()
-        lbc.AddRestraint({'fixed': 0, 'hinge': 4}[kind], list(fs), NUL, err)
-        if err.value:
-            raise Failed(f'{name}: {kind} fixture failed ({err.value})')
-        fixed += list(fs)
-    for ld in loads:
-        fs = list(ld[1])
-        if not fs:
-            raise Failed(f'{name}: a {ld[0]} load has no faces')
-        loaded += fs
-        err = L()
-        if ld[0] == 'normal':
-            # AddForce3 puts the value on EACH face it is given (two faces at 100 N reacted 200 N, 2026-11-12), so each
-            # face gets its own call with its share by area
-            areas = [call(f, 'GetArea') for f in fs]
-            for f, a in zip(fs, areas):
-                err = L()
-                lbc.AddForce3(1, 0, -1, 0, 0, 0, NUL, NUL, False, False, 0, 0, 0, float(ld[2]) * a / sum(areas), [1.0] * 6,
-                              False, False, [f], NUL, False, err)
-                if err.value:
-                    raise Failed(f'{name}: normal load failed ({err.value})')
-            applied += abs(float(ld[2]))
-        elif ld[0] == 'remote':
-            at, f, mo = ld[2], ld[3], ld[4]
-            r = lbc.AddRemoteLoad(1, fs, 0, at[0], at[1], at[2], err)
-            call(r, 'RemoteLoadBeginEdit')
-            r.ConnectionType = 0                   # rigid
-            r.ForceUnit = 0                        # N
-            r.MomentUnit = 0                       # N.m
-            r.SetForceOrTranslationValues2(any(f), f[0] != 0, float(f[0]), f[1] != 0, float(f[1]), f[2] != 0, float(f[2]))
-            r.SetMomentOrRotationValues2(any(mo), mo[0] != 0, float(mo[0]), mo[1] != 0, float(mo[1]), mo[2] != 0, float(mo[2]))
-            rc = call(r, 'RemoteLoadEndEdit')
-            if rc:
-                raise Failed(f'{name}: remote load not accepted ({rc})')
-            applied += float(np.linalg.norm(f))
-        elif ld[0] == 'bearing':
-            f = np.array(ld[2], float)
-            cs = _bearing_csys(d, fs, f, f'BEARING_{tag}_{len(temps)}'.replace(' ', '_'))
-            temps.append(cs)
-            b = lbc.AddBearingLoad(cs, fs, err)
-            if b is None or err.value:
-                raise Failed(f'{name}: bearing load failed ({err.value}): faces must be cylinders about one axis')
-            call(b, 'BearingLoadBeginEdit')
-            b.BearingLoadUnit = 0                  # N
-            b.Direction = BEARING_X                # along the coordinate system's X, which _bearing_csys laid on the force
-            b.XDirectionValue = float(np.linalg.norm(f))
-            b.XDirectionReverse = False
-            b.DistributionType = ld[3] if len(ld) > 3 else BEARING_SINE
-            rc = call(b, 'BearingLoadEndEdit')
-            if rc:
-                raise Failed(f'{name}: bearing load not accepted ({rc})')
-            applied += float(np.linalg.norm(f))
-        else:
-            raise Failed(f'unknown load kind {ld[0]}')
-        if err.value:
-            raise Failed(f'{name}: {ld[0]} load failed ({err.value})')
-    cm = st.ContactManager
-    for kind, fa, fb in contacts:
-        if not fa or not fb:
-            raise Failed(f'{name}: a contact set has an empty side ({len(fa)}, {len(fb)} faces)')
-        err = L()
-        cs = cm.CreateContactSet(kind, dispatch_array(fa), dispatch_array(fb), err)
-        if cs is None or err.value:
-            raise Failed(f'{name}: contact set failed ({err.value})')
-    mesh = st.Mesh
-    mesh.Quality = 1                               # high: second-order tetrahedra
-    for fs, size in ctrl:
-        if not fs:
-            raise Failed(f'{name}: a mesh control has no faces')
-        q = mesh.ApplyMeshControl(list(fs), L())
-        q = q[0] if isinstance(q, tuple) else q
-        call(q, 'MeshControlBeginEdit')
-        q.Units = 0                                # mm
-        q.ElementSize = size
-        q.Ratio = 1.5
-        call(q, 'MeshControlEndEdit')
-    # Simulation writes its meshing scratch files under fixed names (body1.x_b, Vmesh1.mesh, ...) into its one work
-    # folder, %TEMP% for every instance of the user. Two instances meshing at once overwrite each other's files: on
-    # joey-vm (2026-11-15) that gave 74,761 or 145,854 nodes instead of 147,811 and a failed solve ("Interaction(s)
-    # generated by global bonding"). Meshing takes seconds, so meshes queue machine-wide; solves still overlap.
-    with _LaunchLock(3600, MESH_LOCK, 'another instance\'s mesh'):
-        rc = st.CreateMesh(0, el, el * 0.05)       # sizes in mm
-    nodes, elements = int(mesh.NodeCount), int(mesh.ElementCount)
-    log(f'{name}: mesh rc {rc}, {nodes} nodes, {elements} elements, free {free_gb():.1f} GB')
-    if rc or not nodes:
-        raise Failed(f'{name}: mesh failed ({rc}): sliver faces, or an element size larger than a thin wall?',
-                     try_='in this order: a global size three quarters of this one; a local control of half the '
-                          'thinnest wall on the faces of that wall; then find faces under 0.1 mm2 with list_faces(d) '
-                          'and remove what made them (playbook/07-done.md, "Do not stop early")',
-                     stop='three sizes and a local control have all been refused: the geometry has a sliver, so fix '
-                          'the model, not the mesh')
-    if max_nodes is None:      # the solver's limit on this machine; pass max_nodes to hold a job to a smaller budget
-        max_nodes = node_limit(solver)
-    if nodes > max_nodes:      # checked before the solve: pass a smaller max_nodes to hold a job to a budget
-        raise Failed(f'{name}: {nodes} nodes is over {max_nodes}: coarsen the global size and keep the local controls',
-                     try_=f'a global size about {(nodes / max_nodes) ** (1 / 3) * 1.1:.2f} times this one (nodes go with '
-                          'the cube of the size); leave the local controls as they are',
-                     stop='the local controls alone are over the limit: make them cover fewer faces, or take the '
-                          'heavy-solve lock and raise max_nodes, or solve with SOLVER_FFEPLUS, whose limit is '
-                          f'{node_limit(SOLVER_FFEPLUS)} (playbook/05-fea.md)')
-    if solver is not None:
-        log(f'{name}: solver macro:', solver_macro(j, d, tag, solver, Path(d.GetPathName).parent).replace('\n', ' | '))
-    stop, seen = threading.Event(), []
-    watch = threading.Thread(target=_solver_dialogs, args=(j.inst.pid, stop, seen), daemon=True)
-    watch.start()
-    # FFEPlus reserves most of the free memory however small the model, so it is always a heavy solve.
-    heavy = nodes > HEAVY_NODES or solver == SOLVER_FFEPLUS
-    lock = heavy_solve_lock(f'{Path(d.GetPathName).stem}/{name}') if heavy else contextlib.nullcontext()
     try:
-        with lock:
-            rc = call(st, 'RunAnalysis')
-    finally:
-        stop.set()
-        watch.join(5)
-    excessive = any(k == 'excessive' for k, _ in seen)
-    if excessive and not loose_ok:
+        doc_path_str = str(d.GetPathName or '')
+    except Exception:      # noqa: BLE001
+        doc_path_str = ''
+    doc_path = Path(doc_path_str) if doc_path_str else None
+    should_keep = bool(keep_study or os.environ.get('SWFEA_KEEP') == '1')
+    temps = []
+    study_deleted = False
+    succeeded = False
+    try:
+        comp = st.SolidManager.GetComponentAt(0, L())
+        named = [(b, str(call(b, 'SolidBodyName'))) for b in (comp.GetSolidBodyAt(k, L()) for k in range(comp.SolidBodyCount))]
+        hits = {bname: [key for key in (materials or {}) if key.lower() in bname.lower()] for _, bname in named}
+        unused = sorted(set(materials or {}) - {key for hit in hits.values() for key in hit})
+        twice = {bname: hit for bname, hit in hits.items() if len(hit) > 1}
+        if unused or twice:
+            sm.DeleteStudy(tag)                        # or the corrected call cannot make a study of this name
+            study_deleted = True
+            if twice:
+                raise Failed(f'{name}: a body matches more than one materials key: {twice}')
+            raise Failed(f'{name}: materials keys {unused} match no body. The bodies are: {[bname for _, bname in named]}')
+        for b, bname in named:
+            mat = materials[hits[bname][0]] if hits[bname] else material
+            _material(b, mat)
+            if materials:
+                log(f'{name}: body "{bname}" is {mat["name"]}')
+        lbc = st.LoadsAndRestraintsManager
+        fixed, loaded, applied = [], [], 0.0
+        for kind, fs in fixtures:
+            if not fs:
+                raise Failed(f'{name}: a {kind} fixture has no faces')
+            err = L()
+            lbc.AddRestraint({'fixed': 0, 'hinge': 4}[kind], list(fs), NUL, err)
+            if err.value:
+                raise Failed(f'{name}: {kind} fixture failed ({err.value})')
+            fixed += list(fs)
+        for ld in loads:
+            fs = list(ld[1])
+            if not fs:
+                raise Failed(f'{name}: a {ld[0]} load has no faces')
+            loaded += fs
+            err = L()
+            if ld[0] == 'normal':
+                # AddForce3 puts the value on EACH face it is given (two faces at 100 N reacted 200 N, 2026-11-12), so each
+                # face gets its own call with its share by area
+                areas = [call(f, 'GetArea') for f in fs]
+                for f, a in zip(fs, areas):
+                    err = L()
+                    lbc.AddForce3(1, 0, -1, 0, 0, 0, NUL, NUL, False, False, 0, 0, 0, float(ld[2]) * a / sum(areas), [1.0] * 6,
+                                  False, False, [f], NUL, False, err)
+                    if err.value:
+                        raise Failed(f'{name}: normal load failed ({err.value})')
+                applied += abs(float(ld[2]))
+            elif ld[0] == 'remote':
+                at, f, mo = ld[2], ld[3], ld[4]
+                r = lbc.AddRemoteLoad(1, fs, 0, at[0], at[1], at[2], err)
+                call(r, 'RemoteLoadBeginEdit')
+                r.ConnectionType = 0                   # rigid
+                r.ForceUnit = 0                        # N
+                r.MomentUnit = 0                       # N.m
+                r.SetForceOrTranslationValues2(any(f), f[0] != 0, float(f[0]), f[1] != 0, float(f[1]), f[2] != 0, float(f[2]))
+                r.SetMomentOrRotationValues2(any(mo), mo[0] != 0, float(mo[0]), mo[1] != 0, float(mo[1]), mo[2] != 0, float(mo[2]))
+                rc = call(r, 'RemoteLoadEndEdit')
+                if rc:
+                    raise Failed(f'{name}: remote load not accepted ({rc})')
+                applied += float(np.linalg.norm(f))
+            elif ld[0] == 'bearing':
+                f = np.array(ld[2], float)
+                cs = _bearing_csys(d, fs, f, f'BEARING_{tag}_{len(temps)}'.replace(' ', '_'))
+                temps.append(cs)
+                b = lbc.AddBearingLoad(cs, fs, err)
+                if b is None or err.value:
+                    raise Failed(f'{name}: bearing load failed ({err.value}): faces must be cylinders about one axis')
+                call(b, 'BearingLoadBeginEdit')
+                b.BearingLoadUnit = 0                  # N
+                b.Direction = BEARING_X                # along the coordinate system's X, which _bearing_csys laid on the force
+                b.XDirectionValue = float(np.linalg.norm(f))
+                b.XDirectionReverse = False
+                b.DistributionType = ld[3] if len(ld) > 3 else BEARING_SINE
+                rc = call(b, 'BearingLoadEndEdit')
+                if rc:
+                    raise Failed(f'{name}: bearing load not accepted ({rc})')
+                applied += float(np.linalg.norm(f))
+            else:
+                raise Failed(f'unknown load kind {ld[0]}')
+            if err.value:
+                raise Failed(f'{name}: {ld[0]} load failed ({err.value})')
+        cm = st.ContactManager
+        for kind, fa, fb in contacts:
+            if not fa or not fb:
+                raise Failed(f'{name}: a contact set has an empty side ({len(fa)}, {len(fb)} faces)')
+            err = L()
+            cs = cm.CreateContactSet(kind, dispatch_array(fa), dispatch_array(fb), err)
+            if cs is None or err.value:
+                raise Failed(f'{name}: contact set failed ({err.value})')
+        mesh = st.Mesh
+        mesh.Quality = 1                               # high: second-order tetrahedra
+        for fs, size in ctrl:
+            if not fs:
+                raise Failed(f'{name}: a mesh control has no faces')
+            q = mesh.ApplyMeshControl(list(fs), L())
+            q = q[0] if isinstance(q, tuple) else q
+            call(q, 'MeshControlBeginEdit')
+            q.Units = 0                                # mm
+            q.ElementSize = size
+            q.Ratio = 1.5
+            call(q, 'MeshControlEndEdit')
+        # Simulation writes its meshing scratch files under fixed names (body1.x_b, Vmesh1.mesh, ...) into its one work
+        # folder, %TEMP% for every instance of the user. Two instances meshing at once overwrite each other's files: on
+        # joey-vm (2026-11-15) that gave 74,761 or 145,854 nodes instead of 147,811 and a failed solve ("Interaction(s)
+        # generated by global bonding"). Meshing takes seconds, so meshes queue machine-wide; solves still overlap.
+        with _LaunchLock(3600, MESH_LOCK, 'another instance\'s mesh'):
+            rc = st.CreateMesh(0, el, el * 0.05)       # sizes in mm
+        nodes, elements = int(mesh.NodeCount), int(mesh.ElementCount)
+        log(f'{name}: mesh rc {rc}, {nodes} nodes, {elements} elements, free {free_gb():.1f} GB')
+        if rc or not nodes:
+            raise Failed(f'{name}: mesh failed ({rc}): sliver faces, or an element size larger than a thin wall?',
+                         try_='in this order: a global size three quarters of this one; a local control of half the '
+                              'thinnest wall on the faces of that wall; then find faces under 0.1 mm2 with list_faces(d) '
+                              'and remove what made them (playbook/07-done.md, "Do not stop early")',
+                         stop='three sizes and a local control have all been refused: the geometry has a sliver, so fix '
+                              'the model, not the mesh')
+        if max_nodes is None:      # the solver's limit on this machine; pass max_nodes to hold a job to a smaller budget
+            max_nodes = node_limit(solver)
+        if nodes > max_nodes:      # checked before the solve: pass a smaller max_nodes to hold a job to a budget
+            raise Failed(f'{name}: {nodes} nodes is over {max_nodes}: coarsen the global size and keep the local controls',
+                         try_=f'a global size about {(nodes / max_nodes) ** (1 / 3) * 1.1:.2f} times this one (nodes go with '
+                              'the cube of the size); leave the local controls as they are',
+                         stop='the local controls alone are over the limit: make them cover fewer faces, or take the '
+                              'heavy-solve lock and raise max_nodes, or solve with SOLVER_FFEPLUS, whose limit is '
+                              f'{node_limit(SOLVER_FFEPLUS)} (playbook/05-fea.md)')
+        if solver is not None:
+            log(f'{name}: solver macro:', solver_macro(j, d, tag, solver).replace('\n', ' | '))
+        stop, seen = threading.Event(), []
+        watch = threading.Thread(target=_solver_dialogs, args=(j.inst.pid, stop, seen), daemon=True)
+        watch.start()
+        # FFEPlus reserves most of the free memory however small the model, so it is always a heavy solve.
+        heavy = nodes > HEAVY_NODES or solver == SOLVER_FFEPLUS
+        lock = heavy_solve_lock(f'{Path(d.GetPathName).stem}/{name}') if heavy else contextlib.nullcontext()
         try:
-            sm.DeleteStudy(tag)                    # or the next run cannot make a study of this name
+            with lock:
+                rc = call(st, 'RunAnalysis')
+        finally:
+            stop.set()
+            watch.join(5)
+        excessive = any(k == 'excessive' for k, _ in seen)
+        if excessive and not loose_ok:
+            try:
+                sm.DeleteStudy(tag)                    # or the next run cannot make a study of this name
+                study_deleted = True
+            except Exception as ex:      # noqa: BLE001
+                log(f'{name}: study not deleted ({str(ex)[:80]})')
+            raise Failed(f'{name}: the solver reported excessive displacements: a body is free to move, or held only by '
+                         'something very soft. playbook/05-fea.md, "Contact between bodies"')
+        nomem = [t for k, t in seen if k == 'nomemory']
+        if nomem:
+            m = re.search(r'requested\s*=\s*(\d+).*?available\s*=\s*(\d+)', nomem[0], re.I | re.S)
+            asked = f' (asked for {int(m.group(1)) / 2 ** 20:.1f} GB with {int(m.group(2)) / 2 ** 20:.1f} GB free)' if m else ''
+            raise Failed(f'{name}: the solver ran out of physical memory{asked}: another large solve was running beside it, '
+                         'or the model is too big for this machine with this solver',
+                         try_='run it again alone (static() holds the heavy-solve lock for FFEPlus and for meshes over '
+                              f'{HEAVY_NODES} nodes; a script outside the helpers does not); then a coarser mesh',
+                         stop='it fails alone on an idle machine: the model does not fit; coarsen it or switch solver '
+                              '(playbook/05-fea.md, memory)')
+        if any(k == 'noconverge' for k, _ in seen):    # the solver still writes a result, with a clean reaction: never read it
+            raise Failed(f'{name}: the contact iteration did not converge ("Failure to achieve equilibrium"): a body with '
+                         'nothing to decide which way it goes. Move the pads, or load it the way that seats it. '
+                         'playbook/05-fea.md, "Contact between bodies"')
+        other = [t for k, t in seen if k in ('notice', 'unanswered')]
+        if other:                                      # e.g. "Fixture transfer failed": whatever came back was not the model asked for
+            raise Failed(f'{name}: the solver raised a dialog this helper does not know, so the result is not valid: '
+                         f'{other[0][:300]}')
+        res = st.Results
+        if rc or res is None:
+            raise Failed(f'{name}: solve failed ({rc}). 24 is a singular model (a body free to move) or out of memory: '
+                         'playbook/05-fea.md, "When the solve fails"')
+        raw = _nodes_by_body(d, mesh, nodes, name)
+        if raw is None:
+            raw = _arr(call(mesh, 'GetNodes'), 4)
+        xyz = dict(zip(raw[:, 0].astype(int), raw[:, 1:] * 1000))
+        s = _stress_by_body(d, res, set(xyz), name, _VM_COLS if stress == 'vm' else _STRESS_COLS)
+        if s is None:
+            s = _arr(res.GetStress(0, 1, NUL, 3, L()), 12)       # 3 = N/mm2
+        pos = np.array([xyz[int(i)] for i in s[:, 0]])
+
+        def face_nodes(fs):
+            try:
+                q = _arr(res.GetStressForEntities2(True, 9, 1, NUL, fs, 3, L()), 2)
+                return np.array([xyz[int(i)] for i in q[:, 0] if int(i) in xyz])
+            except Exception as ex:      # noqa: BLE001 - has failed on contact models; the caller is told
+                log(f'{name}: face nodes not read ({str(ex)[:80]}): peaks are NOT cleared of fixtures and loads')
+                return None
+
+        fixed_pts, loaded_pts = face_nodes(fixed), face_nodes(loaded)
+        for label, pts in (('fixture', fixed_pts), ('load', loaded_pts)):      # a wrong face shows here before it shows anywhere
+            if pts is not None and len(pts):
+                log(f'{name}: {label} nodes {len(pts)}, box {pts.min(axis=0).round(2).tolist()} to {pts.max(axis=0).round(2).tolist()}')
+        disp = reaction = None
+        try:
+            disp = _disp_by_body(d, res, set(xyz), name)
+            if disp is None:
+                disp = _arr(res.GetTranslationalDisplacement(1, NUL, 0, L()), 5)   # last argument: 0 mm, 1 cm, 2 m, 3 inch
         except Exception as ex:      # noqa: BLE001
-            log(f'{name}: study not deleted ({str(ex)[:80]})')
-        raise Failed(f'{name}: the solver reported excessive displacements: a body is free to move, or held only by '
-                     'something very soft. playbook/05-fea.md, "Contact between bodies"')
-    nomem = [t for k, t in seen if k == 'nomemory']
-    if nomem:
-        m = re.search(r'requested\s*=\s*(\d+).*?available\s*=\s*(\d+)', nomem[0], re.I | re.S)
-        asked = f' (asked for {int(m.group(1)) / 2 ** 20:.1f} GB with {int(m.group(2)) / 2 ** 20:.1f} GB free)' if m else ''
-        raise Failed(f'{name}: the solver ran out of physical memory{asked}: another large solve was running beside it, '
-                     'or the model is too big for this machine with this solver',
-                     try_='run it again alone (static() holds the heavy-solve lock for FFEPlus and for meshes over '
-                          f'{HEAVY_NODES} nodes; a script outside the helpers does not); then a coarser mesh',
-                     stop='it fails alone on an idle machine: the model does not fit; coarsen it or switch solver '
-                          '(playbook/05-fea.md, memory)')
-    if any(k == 'noconverge' for k, _ in seen):    # the solver still writes a result, with a clean reaction: never read it
-        raise Failed(f'{name}: the contact iteration did not converge ("Failure to achieve equilibrium"): a body with '
-                     'nothing to decide which way it goes. Move the pads, or load it the way that seats it. '
-                     'playbook/05-fea.md, "Contact between bodies"')
-    other = [t for k, t in seen if k in ('notice', 'unanswered')]
-    if other:                                      # e.g. "Fixture transfer failed": whatever came back was not the model asked for
-        raise Failed(f'{name}: the solver raised a dialog this helper does not know, so the result is not valid: '
-                     f'{other[0][:300]}')
-    res = st.Results
-    if rc or res is None:
-        raise Failed(f'{name}: solve failed ({rc}). 24 is a singular model (a body free to move) or out of memory: '
-                     'playbook/05-fea.md, "When the solve fails"')
-    raw = _nodes_by_body(d, mesh, nodes, name)
-    if raw is None:
-        raw = _arr(call(mesh, 'GetNodes'), 4)
-    xyz = dict(zip(raw[:, 0].astype(int), raw[:, 1:] * 1000))
-    s = _stress_by_body(d, res, set(xyz), name, _VM_COLS if stress == 'vm' else _STRESS_COLS)
-    if s is None:
-        s = _arr(res.GetStress(0, 1, NUL, 3, L()), 12)       # 3 = N/mm2
-    pos = np.array([xyz[int(i)] for i in s[:, 0]])
-
-    def face_nodes(fs):
+            log(f'{name}: displacements not read ({str(ex)[:80]})')
         try:
-            q = _arr(res.GetStressForEntities2(True, 9, 1, NUL, fs, 3, L()), 2)
-            return np.array([xyz[int(i)] for i in q[:, 0] if int(i) in xyz])
-        except Exception as ex:      # noqa: BLE001 - has failed on contact models; the caller is told
-            log(f'{name}: face nodes not read ({str(ex)[:80]}): peaks are NOT cleared of fixtures and loads')
-            return None
-
-    fixed_pts, loaded_pts = face_nodes(fixed), face_nodes(loaded)
-    for label, pts in (('fixture', fixed_pts), ('load', loaded_pts)):      # a wrong face shows here before it shows anywhere
-        if pts is not None and len(pts):
-            log(f'{name}: {label} nodes {len(pts)}, box {pts.min(axis=0).round(2).tolist()} to {pts.max(axis=0).round(2).tolist()}')
-    disp = reaction = None
-    try:
-        disp = _disp_by_body(d, res, set(xyz), name)
-        if disp is None:
-            disp = _arr(res.GetTranslationalDisplacement(1, NUL, 0, L()), 5)   # last argument: 0 mm, 1 cm, 2 m, 3 inch
-    except Exception as ex:      # noqa: BLE001
-        log(f'{name}: displacements not read ({str(ex)[:80]})')
-    try:
-        reaction = _reaction_by_faces(res, fixed, name)
-        if reaction is None:
-            reaction = _reaction_by_body(d, res, set(xyz), name)
-        if reaction is None:
-            # per node: id, Fx Fy Fz Fres, Mx My Mz Mres; zero except on restrained nodes. Last argument 0 = N
-            # (1 = lbf). GetReactionForces2 does not exist on SolidWorks 2026.
-            q = _arr(res.GetReactionForcesAndMoments(0, NUL, 0, L()), 9)
-            f = q[:, 1:4].sum(axis=0)
-            reaction = [round(float(v), 3) for v in f] + [round(float(np.linalg.norm(f)), 3)]
-    except Exception as ex:      # noqa: BLE001
-        log(f'{name}: reactions not read ({str(ex)[:80]})')
-    extra = post(st, res) if post is not None else None
-    if not keep_study and os.environ.get('SWFEA_KEEP') != '1':
+            reaction = _reaction_by_faces(res, fixed, name)
+            if reaction is None:
+                reaction = _reaction_by_body(d, res, set(xyz), name)
+            if reaction is None:
+                # per node: id, Fx Fy Fz Fres, Mx My Mz Mres; zero except on restrained nodes. Last argument 0 = N
+                # (1 = lbf). GetReactionForces2 does not exist on SolidWorks 2026.
+                q = _arr(res.GetReactionForcesAndMoments(0, NUL, 0, L()), 9)
+                f = q[:, 1:4].sum(axis=0)
+                reaction = [round(float(v), 3) for v in f] + [round(float(np.linalg.norm(f)), 3)]
+        except Exception as ex:      # noqa: BLE001
+            log(f'{name}: reactions not read ({str(ex)[:80]})')
+        extra = post(st, res) if post is not None else None
+        succeeded = True
+    finally:
         try:
-            sm.DeleteStudy(tag)
-        except Exception:      # noqa: BLE001 - the study staying in the model only costs file size
-            pass
-        for cs in temps:                           # the bearing loads' coordinate systems go with the study
-            _delete_feature(d, cs)
-    # A document closed unsaved after a study and opened again in the same instance fails its next solve at once with
-    # error 24, the solver stopping while it loads its input (selftest beam then loads, 2026-11-12). Saved, it does not.
-    _save_as_is(d)
+            if not should_keep:
+                if not study_deleted:
+                    try:
+                        sm.DeleteStudy(tag)
+                        study_deleted = True
+                    except Exception as ex:      # noqa: BLE001 - the study staying in the model only costs file size
+                        log(f'{name}: study not deleted ({str(ex)[:80]})')
+                for cs in temps:                           # the bearing loads' coordinate systems go with the study
+                    try:
+                        _delete_feature(d, cs)
+                    except Exception:      # noqa: BLE001
+                        pass
+            # A document closed unsaved after a study and opened again in the same instance fails its next solve at once with
+            # error 24, the solver stopping while it loads its input (selftest beam then loads, 2026-11-12). Saved, it does not.
+            if succeeded:
+                _save_as_is(d)
+            elif study_deleted:
+                try:
+                    _save_as_is(d)
+                except Exception:      # noqa: BLE001 - never mask the original solve/setup error
+                    pass
+        finally:
+            if not should_keep and doc_path is not None and doc_path.name:
+                removed = cleanup_study_sidecars(doc_path.parent, doc_path.stem, tag)
+                if removed:
+                    log(f'{name}: cleaned {removed} simulation sidecar file(s)')
     r = Result(name, el, pos, s, fixed_pts, loaded_pts, disp, reaction, nodes, elements, time.time() - t0, applied)
     r.extra, r.excessive = extra, excessive
     return r
