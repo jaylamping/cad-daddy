@@ -4,7 +4,7 @@ name: risk-label
 
 on:
   pull_request_target:
-    types: [opened, edited, synchronize, reopened, ready_for_review]
+    types: [opened, edited, synchronize, reopened]
 
 permissions:
   contents: read
@@ -79,16 +79,16 @@ jobs:
               gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "$old" >/dev/null 2>&1 || true
             done
           else
-            # Reconfirm current PR base/head SHAs before clearing risk:needs-human.
-            LIVE_BASE="$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json baseRefOid -q .baseRefOid)"
-            LIVE_HEAD="$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json headRefOid -q .headRefOid)"
-            if [ "$LIVE_BASE" != "$EXPECTED_BASE_SHA" ] || [ "$LIVE_HEAD" != "$EXPECTED_HEAD_SHA" ]; then
-              echo "PR base/head moved during classification; leaving labels for next run." >&2
-              exit 0
-            fi
             gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --add-label "risk:${TIER}"
-            for old in risk:low risk:medium risk:high risk:needs-human; do
+            for old in risk:low risk:medium risk:high; do
               [ "$old" = "risk:${TIER}" ] && continue
               gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "$old" >/dev/null 2>&1 || true
             done
+            # Atomically fetch current base/head in one request immediately before clearing risk:needs-human.
+            LIVE_REFS="$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json baseRefOid,headRefOid -q '"\(.baseRefOid) \(.headRefOid)"')"
+            if [ "$LIVE_REFS" != "${EXPECTED_BASE_SHA} ${EXPECTED_HEAD_SHA}" ]; then
+              echo "PR base/head moved during classification; keeping risk:needs-human for next run." >&2
+              exit 0
+            fi
+            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "risk:needs-human" >/dev/null 2>&1 || true
           fi

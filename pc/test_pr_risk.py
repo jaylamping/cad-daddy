@@ -176,19 +176,27 @@ def test_sensitive_diff_hunks_untested_code_renames_and_collection_rules():
     assert pure_ren["tier"] == "high"
     assert any("renames production code" in r for r in pure_ren["reasons"])
 
+    # Deleting a collected test under an underscore subdir (e.g. pc/_helpers/test_h.py) MUST be caught
+    del_sub = cpr.classify_diff(
+        [_ns("pc/_helpers/test_h.py", status="D"), _ns("pc/test_vm.py")],
+        [_num("pc/_helpers/test_h.py", 0, 5), _num("pc/test_vm.py", 5, 0)],
+    )
+    assert del_sub["tier"] == "high"
+    assert any("deletes or de-collects test file" in r for r in del_sub["reasons"])
+
     # Editing non-test code with only uncollected or norecursedirs test files escalates to high
     fake_test = cpr.classify_diff(
         [
             _ns("pc/friction.py"),
             _ns("misc/test_fake.py"),
-            _ns("pc/_wip/test_ignored.py"),
+            _ns("pc/.hidden/test_ignored.py"),
             _ns("pc/CVS/test_cvs.py"),
             _ns("pc/foo.egg/test_egg.py"),
         ],
         [
             _num("pc/friction.py", 5, 2),
             _num("misc/test_fake.py", 10, 0),
-            _num("pc/_wip/test_ignored.py", 10, 0),
+            _num("pc/.hidden/test_ignored.py", 10, 0),
             _num("pc/CVS/test_cvs.py", 10, 0),
             _num("pc/foo.egg/test_egg.py", 10, 0),
         ],

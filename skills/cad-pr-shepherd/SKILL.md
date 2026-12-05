@@ -38,10 +38,11 @@ Shepherd a `cad-daddy` pull request through deterministic GitHub Actions CI, an 
      git -C /Users/joseph/code/cad-daddy fetch origin main <base_sha> pull/<num>/head
      MERGE_BASE="$(git -C /Users/joseph/code/cad-daddy merge-base <base_sha> <head_sha>)"
      ```
-   - Run the trusted `origin/main` classifier in isolated Python (`python3 -I` from a temp dir):
+   - Copy BOTH trusted `origin/main` policy scripts into an isolated temp directory and run the classifier with `python3 -I`:
      ```bash
      WORKDIR="$(mktemp -d)"
      git -C /Users/joseph/code/cad-daddy show origin/main:scripts/classify_pr_risk.py > "$WORKDIR/classify_pr_risk.py"
+     git -C /Users/joseph/code/cad-daddy show origin/main:scripts/check_attribution.py > "$WORKDIR/check_attribution.py"
      (cd "$WORKDIR" && python3 -I "$WORKDIR/classify_pr_risk.py" --repo /Users/joseph/code/cad-daddy --range "${MERGE_BASE}..<head_sha>" --max-tier medium --json)
      ```
      *(Fail closed to `high` if `baseRefName != "main"` or `origin/main` lacks `scripts/classify_pr_risk.py`.)*
@@ -64,7 +65,7 @@ Shepherd a `cad-daddy` pull request through deterministic GitHub Actions CI, an 
 3. **Bounded fix loop (max 2 rounds, trusted same-repo branches only):**
    - If CI failed OR reviewer returned `CHANGES_REQUESTED` with any `blocker`/`major` finding:
      - Check out the PR branch in a clean isolated git worktree `$FIX_WT` (never disturbing `/Users/joseph/code/cad-daddy` if it is on another branch or dirty).
-     - Fix the CI failure / review findings cleanly, run `uv run --no-project --with pytest --with numpy --with scipy --with psutil pytest -q`, commit in `$FIX_WT`, capture `NEW_SHA="$(git -C "$FIX_WT" rev-parse HEAD)"`, then run trusted `origin/main` `python3 -I "$WORKDIR/check_attribution.py" --repo "$FIX_WT" range "${MERGE_BASE}..${NEW_SHA}"` **after committing and before pushing**; push (no force-push), and remove `$FIX_WT`.
+     - Fix the CI failure / review findings cleanly, run `uv run --no-project --with pytest --with numpy --with scipy --with psutil pytest -q`, commit in `$FIX_WT`, capture `NEW_SHA="$(git -C "$FIX_WT" rev-parse HEAD)"`, then run `(cd "$WORKDIR" && python3 -I "$WORKDIR/check_attribution.py" --repo "$FIX_WT" range "${MERGE_BASE}..${NEW_SHA}")` **after committing and before pushing**—stop and fix the commit message/author if it exits non-zero; only then push (no force-push) and remove `$FIX_WT`.
      - Wait for CI on `${NEW_SHA}`, re-run the trusted risk classifier on the new merge-base diff, and launch a **new** `delegate_task` reviewer to verify `${NEW_SHA}`.
    - If still not clean after 2 fix rounds, stop and escalate to human review.
 
@@ -75,7 +76,7 @@ Shepherd a `cad-daddy` pull request through deterministic GitHub Actions CI, an 
      3. Independent cross-model reviewer returned `APPROVE` on `<head_sha>` with zero unresolved `blocker`/`major` findings and `risk_override != high`.
      4. `mergeable == MERGEABLE` and no `risk:needs-human` / `review:needs-human` hold label is active.
      5. Trusted `origin/main` `check_attribution.py --repo /Users/joseph/code/cad-daddy` passed on commit range and PR body.
-     6. Post a concise PR comment summarizing CI results, risk tier, and review checks (no AI attribution markers), run `gh pr ready <num>` if draft, **then immediately revalidate** `gh pr view <num> --json baseRefName,baseRefOid,headRefOid,mergeable,labels,statusCheckRollup` to confirm `baseRefName == "main"`, `baseRefOid == <reviewed_base_sha>`, `headRefOid == <reviewed_head_sha>`, `mergeable == MERGEABLE`, and no `risk:needs-human`/`review:needs-human` label appeared (if any changed, abort and restart verification), and merge immediately with head pinning:
+     6. Post a concise PR comment summarizing CI results, risk tier, and review checks (no AI attribution markers), run `gh pr ready <num>` if draft, wait for any re-triggered checks on `<head_sha>` to settle, **then immediately revalidate** `gh pr view <num> --json baseRefName,baseRefOid,headRefOid,mergeable,labels,statusCheckRollup` to confirm `baseRefName == "main"`, `baseRefOid == <reviewed_base_sha>`, `headRefOid == <reviewed_head_sha>`, `mergeable == MERGEABLE`, every required check in `statusCheckRollup` is `SUCCESS`, and no `risk:needs-human`/`review:needs-human` label appeared (if any changed or failed, abort and restart verification), and merge immediately with head pinning:
         ```bash
         gh pr merge <num> --squash --delete-branch --match-head-commit <head_sha>
         ```

@@ -54,9 +54,9 @@ HIGH_RISK_BASENAMES = frozenset(
     {"conftest.py", "pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg"}
 )
 
-# Matches pytest default norecursedirs plus repo-local scratch/cache dirs.
+# Matches pytest default norecursedirs exactly (plus __pycache__).
 IGNORED_TEST_DIR_SEGMENTS = frozenset(
-    {"__pycache__", "build", "CVS", "dist", "node_modules", "venv", ".venv", "{arch}", "_darcs", "_wip"}
+    {"__pycache__", "build", "CVS", "dist", "node_modules", "venv", "{arch}", "_darcs"}
 )
 
 HIGH_RISK_PREFIXES = (
@@ -114,9 +114,9 @@ def is_collected_test_file(path: str) -> bool:
     if not any(p.startswith(prefix) for prefix in COLLECTED_TEST_ROOTS):
         return False
     parts = p.split("/")
-    # Exclude hidden/underscore/egg/norecursedirs subdirectories that pytest skips by default
+    # Exclude only directories pytest skips by default (.*, *.egg, and norecursedirs)
     for seg in parts[1:-1]:
-        if seg.startswith((".", "_")) or seg.endswith(".egg") or seg in IGNORED_TEST_DIR_SEGMENTS:
+        if seg.startswith(".") or seg.endswith(".egg") or seg in IGNORED_TEST_DIR_SEGMENTS:
             return False
     name = parts[-1]
     return (name.startswith("test_") or name.endswith("_test.py")) and name.endswith(".py")
