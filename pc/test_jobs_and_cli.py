@@ -339,6 +339,17 @@ def test_windows_python_helpers_and_parallels_pythonw_launch(tmp_path: Path, mon
     assert calls[1][3] == "cmd.exe"
     assert mf2["runner_pid"] == 5353
 
+    # _read_valid_pid rejects invalid UTF-8, Unicode superscript digits ('²'), zero, and garbage
+    bad_utf8 = tmp_path / "bad_utf8.pid"
+    bad_utf8.write_bytes(b"\xff\xfe\n")
+    assert backends._read_valid_pid(bad_utf8) is None
+    bad_uni = tmp_path / "bad_uni.pid"
+    bad_uni.write_text("²\n", encoding="utf-8")
+    assert backends._read_valid_pid(bad_uni) is None
+    bad_zero = tmp_path / "bad_zero.pid"
+    bad_zero.write_text("0\n", encoding="utf-8")
+    assert backends._read_valid_pid(bad_zero) is None
+
     # Empty/non-numeric runner_detach.pid is NOT accepted as acknowledgment and falls back cleanly
     calls.clear()
     seen_before = {p.name for p in (logs_dir / "jobs").iterdir() if p.is_dir()}
@@ -347,21 +358,22 @@ def test_windows_python_helpers_and_parallels_pythonw_launch(tmp_path: Path, mon
         calls.append(args)
         if args[3] == "wscript.exe":
             new_jdirs = [p for p in (logs_dir / "jobs").iterdir() if p.is_dir() and p.name not in seen_before]
-            (new_jdirs[0] / "runner_detach.pid").write_text("not-a-pid\n", encoding="utf-8")
+            (new_jdirs[0] / "runner_detach.pid").write_bytes(b"\xff\xb2\n")
             return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
         return subprocess.CompletedProcess(list(args), 0, stdout="6464\n", stderr="")
 
     monkeypatch.setattr(vm, "_prlctl", fake_prlctl_corrupt_pid)
     monkeypatch.setattr(backends.time, "sleep", lambda _: None)
     orig_mono = backends.time.monotonic
-    ticks = iter([0.0, 10.0, 20.0])
+    # Allow at least one polling iteration inside the while loop before timing out
+    ticks = iter([0.0, 1.0, 10.0])
     monkeypatch.setattr(backends.time, "monotonic", lambda: next(ticks, 30.0))
     mf3, _ = be.submit_job(script=str(script), lease_id="test-pw", owner_token=lease["owner_token"])
     monkeypatch.setattr(backends.time, "monotonic", orig_mono)
     assert len(calls) == 2
     assert mf3["runner_pid"] == 6464
 
-    # If .runner.lock already exists (detached runner started before PID file appeared), skip cmd.exe fallback
+    # Even if wscript.exe returns non-zero, if .runner.lock already exists, skip cmd.exe fallback and keep job running
     calls.clear()
     seen_before = {p.name for p in (logs_dir / "jobs").iterdir() if p.is_dir()}
 
@@ -369,12 +381,15 @@ def test_windows_python_helpers_and_parallels_pythonw_launch(tmp_path: Path, mon
         calls.append(args)
         new_jdirs = [p for p in (logs_dir / "jobs").iterdir() if p.is_dir() and p.name not in seen_before]
         (new_jdirs[0] / ".runner.lock").write_text("7001\n", encoding="utf-8")
-        return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+        (new_jdirs[0] / "runner_detach.pid").write_text("7001\n", encoding="utf-8")
+        return subprocess.CompletedProcess(list(args), 1, stdout="", stderr="wscript timeout")
 
     monkeypatch.setattr(vm, "_prlctl", fake_prlctl_already_claimed)
     mf4, _ = be.submit_job(script=str(script), lease_id="test-pw", owner_token=lease["owner_token"])
     assert len(calls) == 1
     assert calls[0][3] == "wscript.exe"
+    assert mf4["runner_pid"] == 7001
+    assert mf4["status"] != "failed"
 
     # job_runner.run_job is idempotent: a second runner invocation on the same job_dir is a no-op
     counter_file = tmp_path / "run_count.txt"
@@ -439,3 +454,34 @@ def test_windows_python_helpers_and_parallels_pythonw_launch(tmp_path: Path, mon
     assert exited is True
     assert forced is True
     assert killed_pids == [8888]
+
+    # _kill_windows_tree escalates to taskkill for surviving descendants returned by psutil.wait_procs
+    monkeypatch.undo()
+    taskkill_cmds: list[list[str]] = []
+
+    class FakeChild:
+        pid = 9002
+
+        def kill(self):
+            pass
+
+    class FakeRoot:
+        pid = 9001
+
+        def children(self, recursive=True):
+            return [FakeChild()]
+
+        def kill(self):
+            pass
+
+    import psutil as _psutil
+
+    monkeypatch.setattr(_psutil, "Process", lambda p: FakeRoot())
+    monkeypatch.setattr(_psutil, "wait_procs", lambda targets, timeout=5.0: ([], [FakeChild()]))
+    monkeypatch.setattr(
+        job_runner.subprocess,
+        "run",
+        lambda cmd, **kw: (taskkill_cmds.append(cmd) or subprocess.CompletedProcess(cmd, 0)),
+    )
+    job_runner._kill_windows_tree(9001)
+    assert any("9002" in c for c in taskkill_cmds)

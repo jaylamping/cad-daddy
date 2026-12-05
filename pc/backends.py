@@ -47,14 +47,14 @@ class BackendError(RuntimeError):
 
 
 def _read_valid_pid(pid_file: Path) -> int | None:
-    """Read a positive integer PID from an atomically published PID file, or None if missing/invalid."""
+    """Read a positive ASCII integer PID from an atomically published PID file, or None if missing/invalid."""
     if not pid_file.is_file():
         return None
     try:
-        txt = pid_file.read_text(encoding="utf-8").strip()
+        txt = pid_file.read_text(encoding="utf-8", errors="ignore").strip()
     except OSError:
         return None
-    if txt.isdigit():
+    if txt.isascii() and txt.isdigit():
         val = int(txt)
         if val > 0:
             return val
@@ -431,36 +431,45 @@ class ParallelsBackend:
             guest_vbs,
             check=False,
         )
-        launched_pid: int | None = None
-        if res.returncode == 0:
+        launched_pid: int | None = _read_valid_pid(pid_file)
+        if res.returncode == 0 and launched_pid is None and not runner_lock.is_file():
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
                 launched_pid = _read_valid_pid(pid_file)
                 if launched_pid is not None or runner_lock.is_file():
                     break
                 time.sleep(0.1)
-        if res.returncode != 0 or (launched_pid is None and not runner_lock.is_file()):
+        # Re-check acknowledgment markers regardless of wscript exit code before falling back to cmd.exe.
+        if launched_pid is None:
+            launched_pid = _read_valid_pid(pid_file)
+        runner_started = launched_pid is not None or runner_lock.is_file()
+        if not runner_started:
             cmd_line = f'python "{guest_runner}" --detach --job-dir "{guest_job_dir}" --logs-dir "{guest_logs_dir}"'
             res = vm._prlctl("exec", self.vm_name, "--current-user", "cmd.exe", "/c", cmd_line, check=False)
             launched_pid = _read_valid_pid(pid_file)
-        if res.returncode != 0:
+            runner_started = launched_pid is not None or runner_lock.is_file()
+        if res.returncode != 0 and not runner_started:
             try:
                 (jdir / ".lease_token").unlink(missing_ok=True)
             except OSError:
                 pass
             err = (res.stderr or res.stdout or f"prlctl exit {res.returncode}").strip()
-            jobs.update_job(self.logs_dir, job_id, status="failed", error=f"failed to launch guest runner: {err}")
+            jobs.update_job_if_nonterminal(self.logs_dir, job_id, status="failed", error=f"failed to launch guest runner: {err}")
             raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {err}", exit_code=EXIT_UNAVAILABLE)
 
         if launched_pid is None:
             launched_pid = _read_valid_pid(pid_file)
-        if launched_pid is None:
+        if launched_pid is None and not runner_lock.is_file():
             pid_line = (res.stdout or "").strip().splitlines()
             cand = pid_line[-1].strip() if pid_line else ""
-            if cand.isdigit() and int(cand) > 0:
+            if cand.isascii() and cand.isdigit() and int(cand) > 0:
                 launched_pid = int(cand)
         if launched_pid is not None:
-            manifest = jobs.update_job(self.logs_dir, job_id, runner_pid=launched_pid)
+            cur = jobs.read_job(self.logs_dir, job_id, reconcile_lost=False) or manifest
+            if cur.get("runner_pid") is None:
+                manifest = jobs.update_job(self.logs_dir, job_id, runner_pid=launched_pid)
+            else:
+                manifest = cur
         return manifest, True
 
     def get_job(self, job_id: str) -> dict[str, Any]:

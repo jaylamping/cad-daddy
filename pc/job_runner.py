@@ -121,6 +121,7 @@ def _cleanup_orphaned_cad_after_force_kill(logs_dir: Path, job_id: str) -> None:
 
 def _kill_windows_tree(pid: int) -> None:
     """Terminate a Windows process and all descendants (required when CREATE_NO_WINDOW prevents CTRL_BREAK_EVENT)."""
+    survivor_pids: list[int] = [int(pid)]
     try:
         import psutil
 
@@ -131,21 +132,24 @@ def _kill_windows_tree(pid: int) -> None:
                 p.kill()
             except psutil.Error:
                 pass
-        psutil.wait_procs(targets, timeout=5.0)
-        return
+        _, alive = psutil.wait_procs(targets, timeout=5.0)
+        if not alive:
+            return
+        survivor_pids = list(dict.fromkeys([int(p.pid) for p in alive] + [int(pid)]))
     except Exception:
         pass
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    try:
-        subprocess.run(
-            ["taskkill", "/PID", str(int(pid)), "/T", "/F"],
-            capture_output=True,
-            timeout=10,
-            check=False,
-            creationflags=no_win,
-        )
-    except Exception:
-        pass
+    for target_pid in survivor_pids:
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(target_pid), "/T", "/F"],
+                capture_output=True,
+                timeout=10,
+                check=False,
+                creationflags=no_win,
+            )
+        except Exception:
+            pass
 
 
 def _claim_runner_slot(job_dir: Path) -> bool:
@@ -220,6 +224,10 @@ def _terminate_child_gracefully(proc: subprocess.Popen[bytes], grace_s: float) -
 def run_job(job_dir: Path, logs_dir: Path) -> int:
     if not _claim_runner_slot(job_dir):
         return 0
+    try:
+        _write_pid_atomic(job_dir / "runner_detach.pid", os.getpid())
+    except OSError:
+        pass
     cfg = load_config()
     job_id = job_dir.name
     mf = read_job(logs_dir, job_id, reconcile_lost=False)
@@ -492,10 +500,12 @@ def main(argv: list[str] | None = None) -> int:
     ldir = Path(args.logs_dir) if args.logs_dir else (jdir.parent.parent if jdir.parent.name == "jobs" else logs_dir_from_config())
     if args.detach:
         pid = spawn_detached(jdir, ldir)
-        try:
-            _write_pid_atomic(jdir / "runner_detach.pid", pid)
-        except OSError:
-            pass
+        # Only publish a provisional detach PID if no winning runner has claimed the slot yet.
+        if not (jdir / ".runner.lock").exists() and not (jdir / "runner_detach.pid").exists():
+            try:
+                _write_pid_atomic(jdir / "runner_detach.pid", pid)
+            except OSError:
+                pass
         if sys.stdout is not None:
             print(pid, flush=True)
         return 0
