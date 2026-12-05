@@ -32,13 +32,16 @@ class _FakeFailed(RuntimeError):
         super().__init__(what)
 
 
-def _eval_vba_expr(expr: str) -> str:
-    """Evaluate a VBA string concatenation of double-quoted literals and ChrW(int) calls."""
+def _eval_vba_expr(expr: str, env: dict[str, str] | None = None) -> str:
+    """Evaluate a VBA string concatenation of double-quoted literals, variables, and ChrW(int) calls."""
+    env = env or {}
     out: list[str] = []
     for part in expr.split(" & "):
         tok = part.strip()
         if tok.startswith('"') and tok.endswith('"'):
             out.append(tok[1:-1])
+        elif tok in env:
+            out.append(env[tok])
         else:
             m = re.fullmatch(r"ChrW\((-?\d+)\)", tok)
             assert m is not None, f"unexpected VBA token: {tok!r}"
@@ -46,9 +49,19 @@ def _eval_vba_expr(expr: str) -> str:
             if val < 0:
                 val += 65536
             out.append(chr(val))
-    # Recombine UTF-16 code units if surrogate pairs exist
     raw = b"".join(ord(c).to_bytes(2, "little") for c in "".join(out))
     return raw.decode("utf-16-le")
+
+
+def _eval_vba_var(macro_text: str, var_name: str) -> str:
+    """Evaluate sequential `var_name = ...` assignment lines in a generated VBA macro."""
+    env: dict[str, str] = {}
+    prefix = f"{var_name} = "
+    for line in macro_text.splitlines():
+        if line.startswith(prefix):
+            env[var_name] = _eval_vba_expr(line[len(prefix):], env)
+    assert var_name in env, f"{var_name} not assigned in macro"
+    return env[var_name]
 
 
 @pytest.fixture()
@@ -155,22 +168,32 @@ def test_cleanup_study_sidecars_removes_only_matching_study_scratch(swfea_mod, t
     assert swfea_mod.cleanup_study_sidecars(tmp_path, "", "tag") == 0
 
 
-def test_cleanup_study_sidecars_preserves_preexisting_colliding_files(swfea_mod, tmp_path: Path):
-    """Colliding names (`part` + `extra-TAG` vs pre-existing `part-extra` + `TAG`) must not delete foreign files."""
-    foreign_cwr = tmp_path / "part-extra-TAG.CWR"
-    foreign_cwr.write_bytes(b"owned-by-part-extra")
+def test_cleanup_study_sidecars_skips_colliding_sibling_models_even_created_after_snapshot(
+    swfea_mod, tmp_path: Path
+):
+    """Colliding sibling models (`part.SLDPRT` + `extra-TAG` vs `part-extra.SLDPRT` + `TAG`) never delete foreign results."""
+    (tmp_path / "part.SLDPRT").write_bytes(b"p1")
+    (tmp_path / "part-extra.SLDPRT").write_bytes(b"p2")
 
+    # Initial snapshot sees no sidecars yet
     preexisting = swfea_mod._snapshot_sidecars(tmp_path, "part", "extra-TAG")
-    assert preexisting == {"part-extra-tag.cwr"}
+    assert preexisting == set()
 
-    # New sidecar created during this run IS cleaned, while pre-existing colliding file is preserved
-    new_bmc = tmp_path / "part-extra-TAG.BMC"
-    new_bmc.write_bytes(b"new-scratch")
-    removed = swfea_mod.cleanup_study_sidecars(tmp_path, "part", "extra-TAG", preexisting=preexisting)
-    assert removed == 1
-    assert foreign_cwr.exists()
-    assert foreign_cwr.read_bytes() == b"owned-by-part-extra"
-    assert not new_bmc.exists()
+    # After snapshot, concurrent study for `part-extra.SLDPRT` creates `part-extra-TAG.CWR`
+    foreign_cwr = tmp_path / "part-extra-TAG.CWR"
+    foreign_cwr.write_bytes(b"foreign-concurrent-results")
+
+    # Neither direction deletes the colliding sidecar
+    assert swfea_mod.cleanup_study_sidecars(tmp_path, "part", "extra-TAG", preexisting=preexisting) == 0
+    assert swfea_mod.cleanup_study_sidecars(tmp_path, "part-extra", "TAG", preexisting=set()) == 0
+    assert foreign_cwr.read_bytes() == b"foreign-concurrent-results"
+
+    # Non-colliding study on `part.SLDPRT` still cleans normally
+    safe_cwr = tmp_path / "part-SAFE_STUDY.CWR"
+    safe_cwr.write_bytes(b"safe-to-clean")
+    assert swfea_mod.cleanup_study_sidecars(tmp_path, "part", "SAFE_STUDY", preexisting=set()) == 1
+    assert not safe_cwr.exists()
+    assert foreign_cwr.read_bytes() == b"foreign-concurrent-results"
 
 
 def test_cleanup_study_sidecars_swallows_permission_error_on_is_dir(swfea_mod, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -182,20 +205,25 @@ def test_cleanup_study_sidecars_swallows_permission_error_on_is_dir(swfea_mod, m
     assert swfea_mod.cleanup_study_sidecars(tmp_path, "part", "TAG") == 0
 
 
-def test_vba_str_encodes_ascii_non_ascii_and_quotes(swfea_mod):
-    assert swfea_mod._vba_str(r"C:\Temp\solver.log") == r'"C:\Temp\solver.log"'
+def test_vba_assign_handles_long_unicode_paths_within_vba_line_limit(swfea_mod):
+    long_unicode_path = r"C:\Users\José_Álvarez\AppData\Local\Temp\\" + ("café_ñ_" * 16) + "solver.log"
+    assert len(long_unicode_path) > 120
     for sample in (
-        r"C:\Users\José\AppData\Local\Temp\solver.log",
+        r"C:\Temp\solver.log",
+        long_unicode_path,
         'study"quoted',
-        "café\tline",
+        "a" * 400,
         "",
     ):
-        encoded = swfea_mod._vba_str(sample)
-        encoded.encode("ascii")
-        assert _eval_vba_expr(encoded) == sample
+        lines = swfea_mod._vba_assign("mlogPath", sample)
+        assert lines
+        for line in lines:
+            line.encode("ascii")
+            assert len(line) <= 200, f"VBA line too long ({len(line)} > 200): {line}"
+        assert _eval_vba_var("\n".join(lines), "mlogPath") == sample
 
 
-def test_solver_macro_stages_in_private_temp_and_handles_unicode_and_explicit_folder(
+def test_solver_macro_stages_in_private_temp_and_handles_long_unicode_and_explicit_folder(
     swfea_mod, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
     model_dir = tmp_path / "shared_model_dir"
@@ -218,22 +246,22 @@ def test_solver_macro_stages_in_private_temp_and_handles_unicode_and_explicit_fo
             mac = Path(mac_path)
             seen_macros.append(mac)
             text = mac.read_bytes().decode("ascii")
-            m = re.search(r"Open (.+) For Output As #1", text)
-            assert m is not None
-            mlog = Path(_eval_vba_expr(m.group(1)))
+            for line in text.splitlines():
+                assert len(line) <= 200, f"VBA line exceeds bounded limit: {len(line)}"
+            mlog = Path(_eval_vba_var(text, "mlogPath"))
             seen_logs.append(mlog)
-            if succeed["ok"]:
+            if succeed["ok"] is True:
                 mlog.write_text("before 0\nset err  0 \nafter 7\n", encoding="ascii")
             elif succeed["ok"] is False:
                 mlog.write_text("before 0\nset err 91 Object variable not set\n", encoding="ascii")
-            # else None: simulate RunMacro2 failing before opening the log
 
     job_obj = types.SimpleNamespace(sw=_FakeSW())
     doc = _FakeDoc()
 
-    # Non-ASCII local %TEMP% path (default folder=None): encodes cleanly as ASCII VBA and cleans up
-    unicode_tmp = tmp_path / "temp_café"
-    unicode_tmp.mkdir()
+    # Long non-ASCII local %TEMP% path (default folder=None): bounded pure-ASCII VBA lines and cleanup
+    unicode_tmp = tmp_path / ("temp_café_ñ_" * 5) / ("sub_é_" * 5)
+    unicode_tmp.mkdir(parents=True)
+    assert len(str(unicode_tmp)) > 120
     monkeypatch.setattr(tempfile, "tempdir", str(unicode_tmp))
 
     out = swfea_mod.solver_macro(job_obj, doc, 'ST"1', 1)
@@ -287,6 +315,7 @@ def _build_fake_fea_env(
     run_analysis_exc=None,
     delete_study_exc=None,
     fail_final_save: bool = False,
+    on_run_analysis=None,
 ):
     doc_path = tmp_path / part_name
     doc_path.write_bytes(b"sldprt")
@@ -367,7 +396,10 @@ def _build_fake_fea_env(
         def RunAnalysis(self):
             state["after_analysis"] = True
             for p in sidecars:
-                p.write_bytes(b"sim-scratch")
+                if not p.exists():
+                    p.write_bytes(b"sim-scratch")
+            if on_run_analysis is not None:
+                on_run_analysis()
             if run_analysis_exc is not None:
                 raise run_analysis_exc
             return 0
@@ -386,9 +418,7 @@ def _build_fake_fea_env(
     class _FakeSW:
         def RunMacro2(self, mac_path, mod, proc, opt, err):
             text = Path(mac_path).read_bytes().decode("ascii")
-            m = re.search(r"Open (.+) For Output As #1", text)
-            assert m is not None
-            Path(_eval_vba_expr(m.group(1))).write_text("before 0\nset err  0 \nafter 7\n", encoding="ascii")
+            Path(_eval_vba_var(text, "mlogPath")).write_text("before 0\nset err  0 \nafter 7\n", encoding="ascii")
 
     class _FakeDoc:
         GetPathName = str(doc_path)
@@ -450,15 +480,15 @@ def test_static_cleans_study_and_sidecars_on_runanalysis_crash(swfea_mod, monkey
     assert not list(tmp_path.glob("solver_*"))
 
 
-def test_static_preserves_sidecars_when_study_may_remain_saved_in_doc(
+def test_static_preserves_sidecars_unless_delete_and_save_both_succeed(
     swfea_mod, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
-    """If DeleteStudy fails or final Save3 fails after study was saved, do not erase the surviving study's .CWR."""
+    """Even with solver=None (where SolidWorks may autosave), never erase sidecars unless DeleteStudy+Save3 succeeded."""
     monkeypatch.setattr(swfea_mod, "_solver_dialogs", lambda pid, stop, seen: stop.wait(0.05))
     monkeypatch.delenv("SWFEA_KEEP", raising=False)
     mat = {"name": "PETG", "EX": 2.0e9, "NUXY": 0.38, "DENS": 1270.0, "SIGYLD": 45e6, "SIGXT": 45e6}
 
-    # Case 1: DeleteStudy raises on successful run -> study saved in doc -> sidecars preserved
+    # Case 1: DeleteStudy raises on successful run -> sidecars preserved
     d1 = tmp_path / "delete_fails_on_success"
     d1.mkdir()
     j1, doc1, faces1, _, sidecars1, _ = _build_fake_fea_env(
@@ -474,28 +504,27 @@ def test_static_preserves_sidecars_when_study_may_remain_saved_in_doc(
     )
     assert r1.nodes == 2
     for p in sidecars1:
-        assert p.exists(), f"erased {p.name} even though DeleteStudy failed and study was saved"
+        assert p.exists(), f"erased {p.name} even though DeleteStudy failed"
 
-    # Case 2: solver_macro saved study, then final Save3 fails -> study remains on disk -> sidecars preserved
-    d2 = tmp_path / "save_fails_after_delete"
+    # Case 2: solver=None, post-processing raises, and final Save3 fails -> study may be autosaved -> sidecars preserved
+    d2 = tmp_path / "autosave_post_and_save_fail"
     d2.mkdir()
-    j2, doc2, faces2, _, sidecars2, _ = _build_fake_fea_env(
-        d2, "ST_KEEP2", fail_final_save=True
-    )
-    with pytest.raises(swfea_mod.Failed, match="save failed"):
+    j2, doc2, faces2, _, sidecars2, _ = _build_fake_fea_env(d2, "ST_KEEP2", fail_final_save=True)
+    with pytest.raises(RuntimeError, match="post failed"):
         swfea_mod.static(
             j2, doc2, "ST_KEEP2", mat,
             fixtures=[("fixed", faces2)],
             loads=[("normal", faces2, 100.0)],
             el=8.0,
-            solver=swfea_mod.SOLVER_DIRECT,
+            solver=None,
             keep_study=False,
+            post=lambda st, res: (_ for _ in ()).throw(RuntimeError("post failed")),
         )
     for p in sidecars2:
-        assert p.exists(), f"erased {p.name} even though final Save3 failed"
+        assert p.exists(), f"erased {p.name} when solver=None and final Save3 failed"
 
-    # Case 3: solver=None (never saved study in doc), RunAnalysis + DeleteStudy both fail -> sidecars cleaned
-    d3 = tmp_path / "unsaved_crash"
+    # Case 3: solver=None, RunAnalysis + DeleteStudy both fail -> study may be autosaved -> sidecars preserved
+    d3 = tmp_path / "dead_com_crash"
     d3.mkdir()
     j3, doc3, faces3, doc_path3, sidecars3, events3 = _build_fake_fea_env(
         d3,
@@ -514,10 +543,12 @@ def test_static_preserves_sidecars_when_study_may_remain_saved_in_doc(
     assert "delete:ST_CRASH" in events3
     assert doc_path3.exists()
     for p in sidecars3:
-        assert not p.exists(), f"leaked unsaved crashed sidecar {p.name}"
+        assert p.exists(), f"erased {p.name} when DeleteStudy failed"
 
 
-def test_static_cleanup_error_never_masks_solve_exception(swfea_mod, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def test_static_cleanup_and_logging_errors_never_mask_solve_exception(
+    swfea_mod, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
     monkeypatch.setattr(swfea_mod, "_solver_dialogs", lambda pid, stop, seen: stop.wait(0.05))
     monkeypatch.delenv("SWFEA_KEEP", raising=False)
     mat = {"name": "PETG", "EX": 2.0e9, "NUXY": 0.38, "DENS": 1270.0, "SIGYLD": 45e6, "SIGXT": 45e6}
@@ -530,6 +561,17 @@ def test_static_cleanup_error_never_masks_solve_exception(swfea_mod, monkeypatch
         "cleanup_study_sidecars",
         lambda *args, **kwargs: (_ for _ in ()).throw(PermissionError("fs denied")),
     )
+    # Also break log() during finally so BrokenPipeError in cleanup diagnostics is tested
+    orig_log = swfea_mod.log
+    call_count = {"n": 0}
+
+    def _broken_log_in_finally(*args, **kwargs):
+        call_count["n"] += 1
+        if any("sidecar cleanup" in str(a) or "study not deleted" in str(a) for a in args):
+            raise BrokenPipeError("broken pipe")
+        return orig_log(*args, **kwargs)
+
+    monkeypatch.setattr(swfea_mod, "log", _broken_log_in_finally)
     with pytest.raises(RuntimeError, match="original RunAnalysis failure"):
         swfea_mod.static(
             j, doc, "ST_MASK", mat,
@@ -540,14 +582,14 @@ def test_static_cleanup_error_never_masks_solve_exception(swfea_mod, monkeypatch
         )
 
 
-def test_static_cleans_sidecars_on_success_and_respects_keep_study_and_preexisting(
+def test_static_cleans_sidecars_on_success_and_preserves_foreign_and_keep_study(
     swfea_mod, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
     monkeypatch.setattr(swfea_mod, "_solver_dialogs", lambda pid, stop, seen: stop.wait(0.05))
     monkeypatch.delenv("SWFEA_KEEP", raising=False)
     mat = {"name": "PETG", "EX": 2.0e9, "NUXY": 0.38, "DENS": 1270.0, "SIGYLD": 45e6, "SIGXT": 45e6}
 
-    # keep_study=False: newly created sidecars cleaned, pre-existing colliding file preserved
+    # Case 1: keep_study=False with pre-existing colliding file -> foreign file and contents preserved
     clean_dir = tmp_path / "clean"
     clean_dir.mkdir()
     foreign = clean_dir / "part-extra-TAG.CWR"
@@ -566,13 +608,34 @@ def test_static_cleans_sidecars_on_success_and_respects_keep_study_and_preexisti
     assert r1.nodes == 2
     assert "delete:extra-TAG" in events1
     assert "save" in events1
-    assert foreign.exists()  # pre-existing colliding file preserved!
+    assert foreign.read_bytes() == b"foreign-study"
     for p in sidecars1:
         if p != foreign:
             assert not p.exists()
     assert doc_path1.exists()
 
-    # keep_study=True: study and sidecars are preserved
+    # Case 2: colliding sibling model (`part-extra.SLDPRT`) creates colliding `.CWR` AFTER snapshot -> preserved!
+    coll_dir = tmp_path / "colliding"
+    coll_dir.mkdir()
+    (coll_dir / "part-extra.SLDPRT").write_bytes(b"sibling-part")
+    late_foreign = coll_dir / "part-extra-TAG.CWR"
+    j_c, doc_c, faces_c, _, _, _ = _build_fake_fea_env(
+        coll_dir,
+        "extra-TAG",
+        part_name="part.SLDPRT",
+        on_run_analysis=lambda: late_foreign.write_bytes(b"concurrent-foreign"),
+    )
+    r_c = swfea_mod.static(
+        j_c, doc_c, "extra-TAG", mat,
+        fixtures=[("fixed", faces_c)],
+        loads=[("normal", faces_c, 100.0)],
+        el=8.0,
+        keep_study=False,
+    )
+    assert r_c.nodes == 2
+    assert late_foreign.read_bytes() == b"concurrent-foreign"
+
+    # Case 3: keep_study=True -> study and sidecars are preserved
     keep_dir = tmp_path / "keep"
     keep_dir.mkdir()
     j2, doc2, faces2, _, sidecars2, events2 = _build_fake_fea_env(keep_dir, "p1a_KEEP")
