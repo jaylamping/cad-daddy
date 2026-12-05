@@ -284,6 +284,9 @@ _PROTECTED_EXTS = frozenset({
 })
 
 
+_MODEL_EXTS = frozenset({'.sldprt', '.sldasm'})
+
+
 def _is_study_sidecar_name(p, prefix, benchmark):
     """True when Path p matches one study's Simulation sidecar naming without matching protected files."""
     name_l = p.name.lower()
@@ -291,6 +294,36 @@ def _is_study_sidecar_name(p, prefix, benchmark):
     if name_l == 'runs.log' or ext_l in _PROTECTED_EXTS:
         return False
     return name_l == benchmark or (p.stem.lower() == prefix and ext_l in _SIDECAR_EXTS)
+
+
+def _has_colliding_model(folder, part_stem, study_tag):
+    """True if folder contains another SolidWorks model whose `<stem>-<study>` can collide with `<part_stem>-<study_tag>`.
+
+    Checks for any sibling `.SLDPRT`/`.SLDASM` with stem `other != part_stem` where `<part_stem>-<study_tag>` starts
+    with `<other>-` (case-insensitive), covering both `part`/`extra-TAG` alongside `part-extra.SLDPRT` and
+    `part-extra`/`TAG` alongside `part.SLDPRT`. Fails closed (True) if folder cannot be listed.
+    """
+    if not folder or not part_stem or not study_tag:
+        return True
+    try:
+        root = Path(folder)
+        if not root.is_dir():
+            return False
+        entries = list(root.iterdir())
+    except OSError:
+        return True
+    own_l = part_stem.lower()
+    prefix = f'{part_stem}-{study_tag}'.lower()
+    for p in entries:
+        try:
+            if p.suffix.lower() not in _MODEL_EXTS:
+                continue
+        except OSError:
+            continue
+        other_l = p.stem.lower()
+        if other_l != own_l and prefix.startswith(f'{other_l}-'):
+            return True
+    return False
 
 
 def _snapshot_sidecars(folder, part_stem, study_tag):
@@ -317,11 +350,13 @@ def cleanup_study_sidecars(folder, part_stem, study_tag, *, preexisting=None):
     """Remove SolidWorks Simulation sidecar files for one study from folder.
 
     Scoped strictly to `<part_stem>-<study_tag>` sidecar extensions and `<part_stem>-<study_tag>-BenchMark-Solver.txt`.
-    When `preexisting` is given (lowercased filenames observed before the study was created), any file in that set is
-    preserved so colliding `<part>-<tag>` names from another model/study are never deleted. Never touches source CAD
-    files, `.npz`/`.json` outputs, `runs.log`, or symlinks. Returns the number of files deleted.
+    Skips cleanup when a sibling `.SLDPRT`/`.SLDASM` in `folder` can produce the same hyphen-joined prefix, and skips
+    any filename listed in `preexisting` (observed before study creation). Never touches source CAD files, `.npz`/`.json`
+    outputs, `runs.log`, or symlinks. Returns the number of files deleted.
     """
     if not folder or not part_stem or not study_tag:
+        return 0
+    if _has_colliding_model(folder, part_stem, study_tag):
         return 0
     try:
         root = Path(folder)
@@ -351,9 +386,9 @@ def cleanup_study_sidecars(folder, part_stem, study_tag, *, preexisting=None):
     return removed
 
 
-def _vba_str(text):
-    """Encode text as an ASCII-only VBA string expression, escaping quotes, controls, and non-ASCII via ChrW()."""
-    parts = []
+def _vba_assign(var_name, text, max_line=200):
+    """Build pure-ASCII VBA assignment lines for var_name, keeping every line <= max_line chars (VBA limit is 1023)."""
+    tokens = []
     buf = []
     for ch in str(text):
         code = ord(ch)
@@ -361,17 +396,37 @@ def _vba_str(text):
             buf.append(ch)
         else:
             if buf:
-                parts.append('"' + ''.join(buf) + '"')
+                tokens.append('"' + ''.join(buf) + '"')
                 buf.clear()
             raw = ch.encode('utf-16-le')
             for i in range(0, len(raw), 2):
                 unit = int.from_bytes(raw[i:i + 2], 'little')
                 if unit > 32767:
                     unit -= 65536
-                parts.append(f'ChrW({unit})')
+                tokens.append(f'ChrW({unit})')
     if buf:
-        parts.append('"' + ''.join(buf) + '"')
-    return ' & '.join(parts) if parts else '""'
+        tokens.append('"' + ''.join(buf) + '"')
+    if not tokens:
+        return [f'{var_name} = ""']
+    chunks = []
+    chunk_limit = max(32, max_line - len(var_name) * 2 - 16)
+    for tok in tokens:
+        if tok.startswith('"') and len(tok) > chunk_limit:
+            inner = tok[1:-1]
+            for i in range(0, len(inner), chunk_limit - 2):
+                chunks.append('"' + inner[i:i + chunk_limit - 2] + '"')
+        else:
+            chunks.append(tok)
+    lines = []
+    cur = f'{var_name} = {chunks[0]}'
+    for tok in chunks[1:]:
+        if len(cur) + 3 + len(tok) <= max_line:
+            cur += ' & ' + tok
+        else:
+            lines.append(cur)
+            cur = f'{var_name} = {var_name} & {tok}'
+    lines.append(cur)
+    return lines
 
 
 def solver_macro(j, d, study, solver, folder=None):
@@ -393,15 +448,20 @@ def solver_macro(j, d, study, solver, folder=None):
         work_path = Path(workdir)
         mlog, mac = work_path / 'solver.log', work_path / 'solver.swb'
         try:
-            mac.write_text('\n'.join([
-                'Dim swApp As Object', 'Sub main()', 'On Error Resume Next', 'Set swApp = Application.SldWorks',
-                f'Open {_vba_str(mlog)} For Output As #1',
+            macro_lines = [
+                'Dim swApp As Object', 'Sub main()', 'Dim mlogPath As String', 'Dim studyName As String',
+                'On Error Resume Next', 'Set swApp = Application.SldWorks',
+                *_vba_assign('mlogPath', str(mlog)),
+                *_vba_assign('studyName', str(study)),
+                'Open mlogPath For Output As #1',
                 'Set cwa = swApp.GetAddInObject("SldWorks.Simulation")', 'Set cw = cwa.CosmosWorks',
                 'Set sm = cw.ActiveDoc.StudyManager',
-                'For i = 0 To sm.StudyCount - 1', 'Set s = sm.GetStudy(i)', f'If s.Name = {_vba_str(study)} Then',
+                'For i = 0 To sm.StudyCount - 1', 'Set s = sm.GetStudy(i)', 'If s.Name = studyName Then',
                 'Set so = s.StaticStudyOptions', 'Print #1, "before "; so.SolverType', 'Err.Clear',
                 f'so.SolverType = {int(solver)}', 'Print #1, "set err "; Err.Number; " "; Err.Description',
-                'Print #1, "after "; s.StaticStudyOptions.SolverType', 'End If', 'Next i', 'Close #1', 'End Sub', '']), encoding='ascii')
+                'Print #1, "after "; s.StaticStudyOptions.SolverType', 'End If', 'Next i', 'Close #1', 'End Sub', '',
+            ]
+            mac.write_text('\n'.join(macro_lines), encoding='ascii')
             e = L()
             j.sw.RunMacro2(str(mac), '', 'main', 1, e)
             text = mlog.read_text(errors='ignore') if mlog.exists() else ''
@@ -743,7 +803,6 @@ def static(j, d, name, material, fixtures, loads, el, ctrl=(), contacts=(), mate
     should_keep = bool(keep_study or os.environ.get('SWFEA_KEEP') == '1')
     temps = []
     study_deleted = False
-    study_saved_in_doc = False
     saved_without_study = False
     succeeded = False
     try:
@@ -869,7 +928,6 @@ def static(j, d, name, material, fixtures, loads, el, ctrl=(), contacts=(), mate
                               'heavy-solve lock and raise max_nodes, or solve with SOLVER_FFEPLUS, whose limit is '
                               f'{node_limit(SOLVER_FFEPLUS)} (playbook/05-fea.md)')
         if solver is not None:
-            study_saved_in_doc = True                  # solver_macro saves the model before running the macro
             log(f'{name}: solver macro:', solver_macro(j, d, tag, solver).replace('\n', ' | '))
         stop, seen = threading.Event(), []
         watch = threading.Thread(target=_solver_dialogs, args=(j.inst.pid, stop, seen), daemon=True)
@@ -957,6 +1015,12 @@ def static(j, d, name, material, fixtures, loads, el, ctrl=(), contacts=(), mate
         extra = post(st, res) if post is not None else None
         succeeded = True
     finally:
+        def _safe_log(*args):
+            try:
+                log(*args)
+            except Exception:      # noqa: BLE001 - cleanup diagnostics must never mask original errors
+                pass
+
         try:
             if not should_keep:
                 if not study_deleted:
@@ -964,7 +1028,7 @@ def static(j, d, name, material, fixtures, loads, el, ctrl=(), contacts=(), mate
                         sm.DeleteStudy(tag)
                         study_deleted = True
                     except Exception as ex:      # noqa: BLE001 - the study staying in the model only costs file size
-                        log(f'{name}: study not deleted ({str(ex)[:80]})')
+                        _safe_log(f'{name}: study not deleted ({str(ex)[:80]})')
                 for cs in temps:                           # the bearing loads' coordinate systems go with the study
                     try:
                         _delete_feature(d, cs)
@@ -982,17 +1046,18 @@ def static(j, d, name, material, fixtures, loads, el, ctrl=(), contacts=(), mate
                 except Exception:      # noqa: BLE001 - never mask the original solve/setup error
                     pass
         finally:
-            can_clean_sidecars = saved_without_study or (not study_saved_in_doc and not succeeded)
+            # Only remove sidecars after DeleteStudy + Save3 both succeeded, because SolidWorks Simulation may
+            # autosave after meshing/solving even when solver_macro() did not run.
             if not should_keep and doc_path is not None and doc_path.name and preexisting is not None:
-                if can_clean_sidecars:
+                if saved_without_study:
                     try:
                         removed = cleanup_study_sidecars(doc_path.parent, doc_path.stem, tag, preexisting=preexisting)
                         if removed:
-                            log(f'{name}: cleaned {removed} simulation sidecar file(s)')
+                            _safe_log(f'{name}: cleaned {removed} simulation sidecar file(s)')
                     except Exception as ex:      # noqa: BLE001 - never mask the original solve/setup error
-                        log(f'{name}: sidecar cleanup skipped ({str(ex)[:80]})')
+                        _safe_log(f'{name}: sidecar cleanup skipped ({str(ex)[:80]})')
                 else:
-                    log(f'{name}: sidecar cleanup skipped because study may remain saved in {doc_path.name}')
+                    _safe_log(f'{name}: sidecar cleanup skipped because study may remain saved in {doc_path.name}')
     r = Result(name, el, pos, s, fixed_pts, loaded_pts, disp, reaction, nodes, elements, time.time() - t0, applied)
     r.extra, r.excessive = extra, excessive
     return r
