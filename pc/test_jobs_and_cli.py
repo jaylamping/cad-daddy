@@ -338,3 +338,104 @@ def test_windows_python_helpers_and_parallels_pythonw_launch(tmp_path: Path, mon
     assert calls[0][3] == "wscript.exe"
     assert calls[1][3] == "cmd.exe"
     assert mf2["runner_pid"] == 5353
+
+    # Empty/non-numeric runner_detach.pid is NOT accepted as acknowledgment and falls back cleanly
+    calls.clear()
+    seen_before = {p.name for p in (logs_dir / "jobs").iterdir() if p.is_dir()}
+
+    def fake_prlctl_corrupt_pid(*args: str, check: bool = True, capture: bool = True):
+        calls.append(args)
+        if args[3] == "wscript.exe":
+            new_jdirs = [p for p in (logs_dir / "jobs").iterdir() if p.is_dir() and p.name not in seen_before]
+            (new_jdirs[0] / "runner_detach.pid").write_text("not-a-pid\n", encoding="utf-8")
+            return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(list(args), 0, stdout="6464\n", stderr="")
+
+    monkeypatch.setattr(vm, "_prlctl", fake_prlctl_corrupt_pid)
+    monkeypatch.setattr(backends.time, "sleep", lambda _: None)
+    orig_mono = backends.time.monotonic
+    ticks = iter([0.0, 10.0, 20.0])
+    monkeypatch.setattr(backends.time, "monotonic", lambda: next(ticks, 30.0))
+    mf3, _ = be.submit_job(script=str(script), lease_id="test-pw", owner_token=lease["owner_token"])
+    monkeypatch.setattr(backends.time, "monotonic", orig_mono)
+    assert len(calls) == 2
+    assert mf3["runner_pid"] == 6464
+
+    # If .runner.lock already exists (detached runner started before PID file appeared), skip cmd.exe fallback
+    calls.clear()
+    seen_before = {p.name for p in (logs_dir / "jobs").iterdir() if p.is_dir()}
+
+    def fake_prlctl_already_claimed(*args: str, check: bool = True, capture: bool = True):
+        calls.append(args)
+        new_jdirs = [p for p in (logs_dir / "jobs").iterdir() if p.is_dir() and p.name not in seen_before]
+        (new_jdirs[0] / ".runner.lock").write_text("7001\n", encoding="utf-8")
+        return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+
+    monkeypatch.setattr(vm, "_prlctl", fake_prlctl_already_claimed)
+    mf4, _ = be.submit_job(script=str(script), lease_id="test-pw", owner_token=lease["owner_token"])
+    assert len(calls) == 1
+    assert calls[0][3] == "wscript.exe"
+
+    # job_runner.run_job is idempotent: a second runner invocation on the same job_dir is a no-op
+    counter_file = tmp_path / "run_count.txt"
+    counter_script = tmp_path / "inc.py"
+    counter_script.write_text(
+        f"from pathlib import Path\np = Path({str(counter_file)!r})\n"
+        "p.write_text(str(int(p.read_text()) + 1 if p.exists() else 1))\n",
+        encoding="utf-8",
+    )
+    mf_once, _ = jobs.create_job(logs_dir, script=str(counter_script), backend="local")
+    jdir_once = jobs.job_dir(logs_dir, mf_once["job_id"])
+    assert job_runner.run_job(jdir_once, logs_dir) == 0
+    assert job_runner.run_job(jdir_once, logs_dir) == 0
+    assert counter_file.read_text(encoding="utf-8") == "1"
+
+    # launch.vbs write failure cleans up .lease_token and marks job failed instead of stranding it
+    orig_write_text = Path.write_text
+
+    def fail_vbs_write(self: Path, *a, **kw):
+        if self.name == "launch.vbs":
+            raise OSError("disk full")
+        return orig_write_text(self, *a, **kw)
+
+    before_ids = {p.name for p in (logs_dir / "jobs").iterdir() if p.is_dir()}
+    monkeypatch.setattr(Path, "write_text", fail_vbs_write)
+    with pytest.raises(backends.BackendError, match="failed to write guest launcher script"):
+        be.submit_job(script=str(script), lease_id="test-pw", owner_token=lease["owner_token"])
+    monkeypatch.setattr(Path, "write_text", orig_write_text)
+    after_ids = {p.name for p in (logs_dir / "jobs").iterdir() if p.is_dir()} - before_ids
+    assert len(after_ids) == 1
+    failed_id = next(iter(after_ids))
+    failed_mf = jobs.read_job(logs_dir, failed_id)
+    assert failed_mf["status"] == "failed"
+    assert not (jobs.job_dir(logs_dir, failed_id) / ".lease_token").exists()
+
+    # Windows cancel fallback kills full descendant tree when CTRL_BREAK_EVENT fails
+    killed_pids: list[int] = []
+
+    class FakeProc:
+        pid = 8888
+        returncode = 1
+
+        def send_signal(self, sig):
+            raise OSError("no console")
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+        def poll(self):
+            return 1
+
+        def wait(self, timeout=None):
+            return 1
+
+    monkeypatch.setattr(job_runner.os, "name", "nt", raising=False)
+    monkeypatch.setattr(job_runner.signal, "CTRL_BREAK_EVENT", 1, raising=False)
+    monkeypatch.setattr(job_runner, "_kill_windows_tree", lambda p: killed_pids.append(p))
+    exited, forced = job_runner._terminate_child_gracefully(FakeProc(), grace_s=0.05)
+    assert exited is True
+    assert forced is True
+    assert killed_pids == [8888]

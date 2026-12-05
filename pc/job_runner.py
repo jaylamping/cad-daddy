@@ -119,6 +119,55 @@ def _cleanup_orphaned_cad_after_force_kill(logs_dir: Path, job_id: str) -> None:
         append_event(logs_dir, "cad_cancel_cleanup_error", {"job_id": job_id, "error": str(exc)})
 
 
+def _kill_windows_tree(pid: int) -> None:
+    """Terminate a Windows process and all descendants (required when CREATE_NO_WINDOW prevents CTRL_BREAK_EVENT)."""
+    try:
+        import psutil
+
+        root = psutil.Process(pid)
+        targets = root.children(recursive=True) + [root]
+        for p in targets:
+            try:
+                p.kill()
+            except psutil.Error:
+                pass
+        psutil.wait_procs(targets, timeout=5.0)
+        return
+    except Exception:
+        pass
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        subprocess.run(
+            ["taskkill", "/PID", str(int(pid)), "/T", "/F"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+            creationflags=no_win,
+        )
+    except Exception:
+        pass
+
+
+def _claim_runner_slot(job_dir: Path) -> bool:
+    """Atomically claim exclusive execution for job_dir so a fallback launch can never double-run a job."""
+    lock = job_dir / ".runner.lock"
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    try:
+        os.write(fd, f"{os.getpid()}\n{time.time():.3f}\n".encode("utf-8"))
+    finally:
+        os.close(fd)
+    return True
+
+
+def _write_pid_atomic(path: Path, pid: int) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    tmp.write_text(f"{int(pid)}\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def _terminate_child_gracefully(proc: subprocess.Popen[bytes], grace_s: float) -> tuple[bool, bool]:
     """Send process-group break/TERM, wait grace_s, escalate to kill if needed.
 
@@ -130,6 +179,7 @@ def _terminate_child_gracefully(proc: subprocess.Popen[bytes], grace_s: float) -
             try:
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
             except Exception:
+                _kill_windows_tree(proc.pid)
                 proc.terminate()
                 forced = True
         else:
@@ -152,6 +202,7 @@ def _terminate_child_gracefully(proc: subprocess.Popen[bytes], grace_s: float) -
     forced = True
     try:
         if os.name == "nt":
+            _kill_windows_tree(proc.pid)
             proc.kill()
         else:
             try:
@@ -167,6 +218,8 @@ def _terminate_child_gracefully(proc: subprocess.Popen[bytes], grace_s: float) -
 
 
 def run_job(job_dir: Path, logs_dir: Path) -> int:
+    if not _claim_runner_slot(job_dir):
+        return 0
     cfg = load_config()
     job_id = job_dir.name
     mf = read_job(logs_dir, job_id, reconcile_lost=False)
@@ -440,7 +493,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.detach:
         pid = spawn_detached(jdir, ldir)
         try:
-            (jdir / "runner_detach.pid").write_text(f"{pid}\n", encoding="utf-8")
+            _write_pid_atomic(jdir / "runner_detach.pid", pid)
         except OSError:
             pass
         if sys.stdout is not None:

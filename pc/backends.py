@@ -46,6 +46,21 @@ class BackendError(RuntimeError):
         self.exit_code = exit_code
 
 
+def _read_valid_pid(pid_file: Path) -> int | None:
+    """Read a positive integer PID from an atomically published PID file, or None if missing/invalid."""
+    if not pid_file.is_file():
+        return None
+    try:
+        txt = pid_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if txt.isdigit():
+        val = int(txt)
+        if val > 0:
+            return val
+    return None
+
+
 class _RejectRedirects(urllib.request.HTTPRedirectHandler):
     """Never forward Authorization bearer tokens across HTTP redirects."""
 
@@ -379,21 +394,32 @@ class ParallelsBackend:
 
         # Spawn job_runner.py detached in the logged-in user session via System32 wscript.exe (GUI subsystem: zero
         # Windows Terminal popups, always on system PATH unlike user-installed pythonw, and WshShell.Run expands user
-        # PATH with SW_HIDE=0), falling back to cmd.exe only if wscript fails or never produces runner_detach.pid.
+        # PATH with SW_HIDE=0), falling back to cmd.exe only if wscript fails and no runner claimed the job.
         jdir = jobs.job_dir(self.logs_dir, job_id)
         pid_file = jdir / "runner_detach.pid"
+        runner_lock = jdir / ".runner.lock"
         vbs_file = jdir / "launch.vbs"
         vbs_args = f'""{guest_runner}"" --detach --job-dir ""{guest_job_dir}"" --logs-dir ""{guest_logs_dir}""'
-        vbs_file.write_text(
-            "On Error Resume Next\n"
-            'Set sh = CreateObject("WScript.Shell")\n'
-            f'rc = sh.Run("pythonw {vbs_args}", 0, True)\n'
-            "If Err.Number <> 0 Or rc <> 0 Then\n"
-            "  Err.Clear\n"
-            f'  sh.Run "python {vbs_args}", 0, True\n'
-            "End If\n",
-            encoding="utf-8",
-        )
+        try:
+            vbs_file.write_text(
+                "On Error Resume Next\n"
+                'Set sh = CreateObject("WScript.Shell")\n'
+                f'rc = sh.Run("pythonw {vbs_args}", 0, True)\n'
+                "If Err.Number <> 0 Or rc <> 0 Then\n"
+                "  Err.Clear\n"
+                f'  sh.Run "python {vbs_args}", 0, True\n'
+                "End If\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            try:
+                (jdir / ".lease_token").unlink(missing_ok=True)
+            except OSError:
+                pass
+            err = f"failed to write guest launcher script: {exc}"
+            jobs.update_job(self.logs_dir, job_id, status="failed", error=err)
+            raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {err}", exit_code=EXIT_UNAVAILABLE) from None
+
         guest_vbs = f"{guest_job_dir}\\launch.vbs"
         res = vm._prlctl(
             "exec",
@@ -405,13 +431,18 @@ class ParallelsBackend:
             guest_vbs,
             check=False,
         )
+        launched_pid: int | None = None
         if res.returncode == 0:
             deadline = time.monotonic() + 5.0
-            while not pid_file.is_file() and time.monotonic() < deadline:
+            while time.monotonic() < deadline:
+                launched_pid = _read_valid_pid(pid_file)
+                if launched_pid is not None or runner_lock.is_file():
+                    break
                 time.sleep(0.1)
-        if res.returncode != 0 or not pid_file.is_file():
+        if res.returncode != 0 or (launched_pid is None and not runner_lock.is_file()):
             cmd_line = f'python "{guest_runner}" --detach --job-dir "{guest_job_dir}" --logs-dir "{guest_logs_dir}"'
             res = vm._prlctl("exec", self.vm_name, "--current-user", "cmd.exe", "/c", cmd_line, check=False)
+            launched_pid = _read_valid_pid(pid_file)
         if res.returncode != 0:
             try:
                 (jdir / ".lease_token").unlink(missing_ok=True)
@@ -421,17 +452,15 @@ class ParallelsBackend:
             jobs.update_job(self.logs_dir, job_id, status="failed", error=f"failed to launch guest runner: {err}")
             raise BackendError(f"Failed to launch detached runner in {self.vm_name}: {err}", exit_code=EXIT_UNAVAILABLE)
 
-        pid_txt = ""
-        if pid_file.is_file():
-            try:
-                pid_txt = pid_file.read_text(encoding="utf-8").strip()
-            except OSError:
-                pid_txt = ""
-        if not pid_txt:
+        if launched_pid is None:
+            launched_pid = _read_valid_pid(pid_file)
+        if launched_pid is None:
             pid_line = (res.stdout or "").strip().splitlines()
-            pid_txt = pid_line[-1].strip() if pid_line else ""
-        if pid_txt.isdigit():
-            manifest = jobs.update_job(self.logs_dir, job_id, runner_pid=int(pid_txt))
+            cand = pid_line[-1].strip() if pid_line else ""
+            if cand.isdigit() and int(cand) > 0:
+                launched_pid = int(cand)
+        if launched_pid is not None:
+            manifest = jobs.update_job(self.logs_dir, job_id, runner_pid=launched_pid)
         return manifest, True
 
     def get_job(self, job_id: str) -> dict[str, Any]:
