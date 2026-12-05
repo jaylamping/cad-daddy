@@ -37,12 +37,20 @@ HIGH_RISK_EXACT = frozenset(
         "AGENTS.md",
         "RULES.md",
         "pyproject.toml",
+        "pytest.ini",
+        ".pytest.ini",
+        "tox.ini",
+        "setup.cfg",
         "cad_daddy.toml",
         "pc/server.py",
         "pc/tunnel.py",
         "pc/reviews.py",
     }
 )
+
+HIGH_RISK_BASENAMES = frozenset({"conftest.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg"})
+
+IGNORED_TEST_DIR_SEGMENTS = frozenset({"__pycache__", "build", "dist", "node_modules", "venv", ".venv", "_wip"})
 
 HIGH_RISK_PREFIXES = (
     ".github/",
@@ -98,14 +106,21 @@ def is_collected_test_file(path: str) -> bool:
     p = _norm_path(path)
     if not any(p.startswith(prefix) for prefix in COLLECTED_TEST_ROOTS):
         return False
-    name = Path(p).name
-    return name.startswith("test_") and name.endswith(".py")
+    parts = p.split("/")
+    # Exclude hidden/underscore/ignored subdirectories that pytest skips or does not collect reliably
+    for seg in parts[1:-1]:
+        if seg.startswith((".", "_")) or seg in IGNORED_TEST_DIR_SEGMENTS:
+            return False
+    name = parts[-1]
+    return (name.startswith("test_") or name.endswith("_test.py")) and name.endswith(".py")
 
 
 def is_high_risk_path(path: str) -> str | None:
     p = _norm_path(path)
     if p in HIGH_RISK_EXACT:
         return f"touches high-risk path `{p}`"
+    if Path(p).name in HIGH_RISK_BASENAMES:
+        return f"touches pytest/build configuration `{p}`"
     for prefix in HIGH_RISK_PREFIXES:
         if p.startswith(prefix):
             return f"touches high-risk area `{p}` (under `{prefix}`)"
@@ -131,6 +146,8 @@ def _git(repo: Path, *args: str) -> str:
         ["git", "-C", str(repo), "-c", "core.quotepath=false", *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if res.returncode != 0:
@@ -213,16 +230,25 @@ def parse_numstat_z(text: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _is_scannable_code(path: str) -> bool:
+    return bool(path) and not is_collected_test_file(path) and not is_doc_only_file(path)
+
+
 def scan_sensitive_patch(patch_text: str) -> list[str]:
-    """Scan unified diff hunks for sensitive markers in non-test code files, including whole-file deletions."""
+    """Scan unified diff hunks for sensitive markers in non-test code files.
+
+    Evaluates removed lines against the old path (`--- a/...`) and added lines against
+    the new path (`+++ b/...`) so whole-file deletions and renames into test/doc paths
+    never hide removed security/control logic.
+    """
     findings: list[str] = []
     seen: set[str] = set()
     old_file = ""
-    current_file = ""
+    new_file = ""
     for line in patch_text.splitlines():
         if line.startswith("diff --git "):
             old_file = ""
-            current_file = ""
+            new_file = ""
             continue
         if line.startswith("--- "):
             src = line[4:].strip()
@@ -234,27 +260,33 @@ def scan_sensitive_patch(patch_text: str) -> list[str]:
             dst = line[4:].strip()
             if dst.startswith("b/"):
                 dst = dst[2:]
-            # Retain old_file when a file is completely deleted (+++ /dev/null)
-            current_file = old_file if dst == "/dev/null" else _norm_path(dst)
+            new_file = "" if dst == "/dev/null" else _norm_path(dst)
             continue
-        if not current_file or is_collected_test_file(current_file) or is_doc_only_file(current_file):
-            continue
+
+        targets: list[str] = []
         check_line = ""
         if line.startswith("@@ "):
             parts = line.split("@@", 2)
             check_line = parts[2] if len(parts) == 3 else ""
-        elif (line.startswith("+") and not line.startswith("+++")) or (
-            line.startswith("-") and not line.startswith("---")
-        ):
+            targets = [p for p in dict.fromkeys([old_file, new_file]) if _is_scannable_code(p)]
+        elif line.startswith("-") and not line.startswith("---"):
             check_line = line[1:]
+            if _is_scannable_code(old_file):
+                targets = [old_file]
+        elif line.startswith("+") and not line.startswith("+++"):
+            check_line = line[1:]
+            if _is_scannable_code(new_file):
+                targets = [new_file]
         else:
             continue
-        for pat, desc in SENSITIVE_DIFF_MARKERS:
-            if pat.search(check_line):
-                msg = f"`{current_file}` {desc}"
-                if msg not in seen:
-                    seen.add(msg)
-                    findings.append(msg)
+
+        for target in targets:
+            for pat, desc in SENSITIVE_DIFF_MARKERS:
+                if pat.search(check_line):
+                    msg = f"`{target}` {desc}"
+                    if msg not in seen:
+                        seen.add(msg)
+                        findings.append(msg)
     return findings
 
 

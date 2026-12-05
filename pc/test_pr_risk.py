@@ -84,6 +84,8 @@ def test_high_risk_paths_and_self_modification_are_always_blocked():
         "RULES.md",
         "CLAUDE.md",
         "pyproject.toml",
+        "pytest.ini",
+        "pc/conftest.py",
         "pc/server.py",
         "pc/tunnel.py",
         "pc/reviews.py",
@@ -99,10 +101,10 @@ def test_high_risk_paths_and_self_modification_are_always_blocked():
         assert res["auto_merge_eligible"] is False
         assert "risk:needs-human" in res["labels_to_add"]
 
-    # Collected unit tests inside solidworks/ remain low risk
+    # Collected unit tests inside solidworks/ (both test_*.py and *_test.py) remain low risk
     sw_test = cpr.classify_diff(
-        [_ns("solidworks/test_sw_instance.py")],
-        [_num("solidworks/test_sw_instance.py", 20, 2)],
+        [_ns("solidworks/test_sw_instance.py"), _ns("pc/extra_test.py")],
+        [_num("solidworks/test_sw_instance.py", 20, 2), _num("pc/extra_test.py", 10, 0)],
     )
     assert sw_test["tier"] == "low"
     assert sw_test["auto_merge_eligible"] is True
@@ -142,10 +144,31 @@ def test_sensitive_diff_hunks_untested_code_renames_and_collection_rules():
     assert del_sec["tier"] == "high"
     assert any("validate_script_path" in r for r in del_sec["reasons"])
 
-    # Editing non-test code with only an uncollected test file (outside pc/, solidworks/) escalates to high
+    # Rename from production code to test/docs that deletes sensitive lines MUST still be caught
+    patch_rename_del = (
+        "diff --git a/pc/guard.py b/pc/test_guard.py\n"
+        "similarity index 50%\n"
+        "rename from pc/guard.py\n"
+        "rename to pc/test_guard.py\n"
+        "--- a/pc/guard.py\n"
+        "+++ b/pc/test_guard.py\n"
+        "@@ -1,2 +1,1 @@\n"
+        "-def check(p):\n"
+        "-    return validate_script_path(p)\n"
+        "+def test_dummy(): pass\n"
+    )
+    ren_sec = cpr.classify_diff(
+        [_ns("pc/test_guard.py", status="R", old_path="pc/guard.py")],
+        [_num("pc/test_guard.py", 1, 2, old_path="pc/guard.py")],
+        patch_text=patch_rename_del,
+    )
+    assert ren_sec["tier"] == "high"
+    assert any("validate_script_path" in r for r in ren_sec["reasons"])
+
+    # Editing non-test code with only an uncollected or ignored-subdir test file escalates to high
     fake_test = cpr.classify_diff(
-        [_ns("pc/friction.py"), _ns("misc/test_fake.py")],
-        [_num("pc/friction.py", 5, 2), _num("misc/test_fake.py", 10, 0)],
+        [_ns("pc/friction.py"), _ns("misc/test_fake.py"), _ns("pc/_wip/test_ignored.py")],
+        [_num("pc/friction.py", 5, 2), _num("misc/test_fake.py", 10, 0), _num("pc/_wip/test_ignored.py", 10, 0)],
     )
     assert fake_test["tier"] == "high"
     assert any("without adding/updating collected unit tests" in r for r in fake_test["reasons"])
@@ -184,7 +207,14 @@ def test_sensitive_diff_hunks_untested_code_renames_and_collection_rules():
 
 def test_classify_git_range_end_to_end_including_quoted_paths_and_deletions(tmp_path: Path):
     def git(*args: str) -> str:
-        return subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True, text=True).stdout
+        return subprocess.run(
+            ["git", "-C", str(tmp_path), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        ).stdout
 
     git("init")
     git("config", "user.name", "Test User")
@@ -231,3 +261,15 @@ def test_classify_git_range_end_to_end_including_quoted_paths_and_deletions(tmp_
     assert res_hi["tier"] == "high"
     assert any(".github/café workflow.yml" in r for r in res_hi["reasons"])
     assert any("validate_script_path" in r for r in res_hi["reasons"])
+
+    # 3. check_attribution.py works when copied to a temp dir and invoked with --repo
+    copy_script = tmp_path / "copied_check_attribution.py"
+    copy_script.write_text((ROOT / "scripts" / "check_attribution.py").read_text(encoding="utf-8"), encoding="utf-8")
+    chk = subprocess.run(
+        [sys.executable, "-I", str(copy_script), "--repo", str(tmp_path), "range", f"{base}..{head_hi}"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert chk.returncode == 0, chk.stderr
