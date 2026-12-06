@@ -89,6 +89,7 @@ def build_contract(cfg: dict[str, Any]) -> dict[str, Any]:
             "CAD_DADDY_CONFIG": "Override TOML config file path.",
         },
         "injected_job_env_vars": [
+            "CAD_DADDY_ROOT",
             "CAD_JOB_ID",
             "CAD_JOB_DIR",
             "CAD_LOGS_DIR",

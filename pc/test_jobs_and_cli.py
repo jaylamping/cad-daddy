@@ -636,3 +636,66 @@ def test_windows_python_helpers_and_parallels_pythonw_launch(tmp_path: Path, mon
     )
     job_runner._kill_windows_tree(9001)
     assert any("9002" in c for c in taskkill_cmds)
+
+
+def test_job_runner_injects_cad_daddy_root_without_overriding_explicit_value(tmp_path: Path, monkeypatch):
+    import job_runner
+
+    logs_dir = tmp_path / "logs"
+    scratch_dir = tmp_path / "scratch"
+    script = tmp_path / "print_root.py"
+    script.write_text(
+        "import os; print(repr(os.environ.get('CAD_DADDY_ROOT')))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CAD_LOGS_DIR", str(logs_dir))
+    monkeypatch.setenv("CAD_SCRATCH_DIR", str(scratch_dir))
+    monkeypatch.setenv("CAD_ALLOWED_SCRIPT_ROOTS", str(tmp_path))
+
+    def _run_once() -> str:
+        mf, _ = jobs.create_job(logs_dir, script=str(script), cwd=str(tmp_path), backend="local")
+        jdir = jobs.job_dir(logs_dir, mf["job_id"])
+        rc = job_runner.run_job(jdir, logs_dir, allowed_roots=[tmp_path])
+        assert rc == 0
+        return (jdir / "stdout.log").read_text(encoding="utf-8").strip()
+
+    # 1. Unset CAD_DADDY_ROOT defaults to the running cad-daddy checkout root.
+    monkeypatch.delenv("CAD_DADDY_ROOT", raising=False)
+    expected_root = str(Path(job_runner.__file__).resolve().parents[1])
+    assert _run_once() == repr(expected_root)
+
+    # 2. Whitespace-only CAD_DADDY_ROOT also falls back to the running checkout root.
+    monkeypatch.setenv("CAD_DADDY_ROOT", "   ")
+    assert _run_once() == repr(expected_root)
+
+    # 3. Explicit CAD_DADDY_ROOT is preserved verbatim.
+    custom_root = str(tmp_path / "custom-cad-daddy")
+    monkeypatch.setenv("CAD_DADDY_ROOT", custom_root)
+    assert _run_once() == repr(custom_root)
+
+    # 4. Non-editable site-packages layout (pc/ + solidworks/sw_instance.py without cad_daddy.toml) stays unset.
+    site_pkgs = tmp_path / "site-packages"
+    (site_pkgs / "pc").mkdir(parents=True)
+    (site_pkgs / "solidworks").mkdir(parents=True)
+    (site_pkgs / "solidworks" / "sw_instance.py").write_text("", encoding="utf-8")
+    monkeypatch.delenv("CAD_DADDY_ROOT", raising=False)
+    monkeypatch.setattr(job_runner, "_REPO_ROOT", site_pkgs)
+    assert _run_once() == repr(None)
+
+    # 5. Probe OSError (e.g. PermissionError / share I/O failure) degrades cleanly without wedging job in running.
+    unreadable_root = tmp_path / "unreadable-checkout"
+    orig_is_file = Path.is_file
+
+    def _flaky_is_file(self: Path) -> bool:
+        if self == unreadable_root or unreadable_root in self.parents:
+            raise PermissionError("simulated share probe failure")
+        return orig_is_file(self)
+
+    monkeypatch.setattr(job_runner, "_REPO_ROOT", unreadable_root)
+    monkeypatch.setattr(Path, "is_file", _flaky_is_file)
+    assert _run_once() == repr(None)
+    monkeypatch.setattr(Path, "is_file", orig_is_file)
+
+    # 6. CLI contract advertises CAD_DADDY_ROOT among injected_job_env_vars.
+    contract = cli.build_contract(config.load_config(include_user=False))
+    assert "CAD_DADDY_ROOT" in contract["injected_job_env_vars"]
