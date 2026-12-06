@@ -25,7 +25,8 @@ import time
 from pathlib import Path
 
 _PC_DIR = Path(__file__).resolve().parent
-_SW_DIR = _PC_DIR.parent / "solidworks"
+_REPO_ROOT = _PC_DIR.parent
+_SW_DIR = _REPO_ROOT / "solidworks"
 if str(_PC_DIR) not in sys.path:
     sys.path.insert(0, str(_PC_DIR))
 
@@ -320,6 +321,8 @@ def run_job(job_dir: Path, logs_dir: Path, *, allowed_roots: list[Path] | None =
     env["CAD_LOGS_DIR"] = str(logs_dir)
     env["CAD_SCRATCH_DIR"] = str(scratch)
     env["CAD_CANCEL_FILE"] = str(cancel_path)
+    if not env.get("CAD_DADDY_ROOT", "").strip() and (_REPO_ROOT / "solidworks" / "sw_instance.py").is_file():
+        env["CAD_DADDY_ROOT"] = str(_REPO_ROOT)
     env.pop("CAD_VM_LEASE_TOKEN", None)
 
     stdout_path = job_dir / "stdout.log"
