@@ -41,6 +41,17 @@ from jobs import append_event, read_job, update_job, validate_script_path  # noq
 import vm  # noqa: E402
 
 
+def _default_cad_daddy_root(repo_root: Path | None = None) -> str | None:
+    """Return the running cad-daddy checkout root when checkout markers are readable, else None."""
+    root = _REPO_ROOT if repo_root is None else repo_root
+    try:
+        if (root / "solidworks" / "sw_instance.py").is_file() and (root / "cad_daddy.toml").is_file():
+            return str(root)
+    except OSError:
+        return None
+    return None
+
+
 def _consume_lease_token(job_dir: Path) -> str:
     tok_file = job_dir / ".lease_token"
     if tok_file.is_file():
@@ -321,8 +332,10 @@ def run_job(job_dir: Path, logs_dir: Path, *, allowed_roots: list[Path] | None =
     env["CAD_LOGS_DIR"] = str(logs_dir)
     env["CAD_SCRATCH_DIR"] = str(scratch)
     env["CAD_CANCEL_FILE"] = str(cancel_path)
-    if not env.get("CAD_DADDY_ROOT", "").strip() and (_REPO_ROOT / "solidworks" / "sw_instance.py").is_file():
-        env["CAD_DADDY_ROOT"] = str(_REPO_ROOT)
+    if not env.get("CAD_DADDY_ROOT", "").strip():
+        default_root = _default_cad_daddy_root()
+        if default_root:
+            env["CAD_DADDY_ROOT"] = default_root
     env.pop("CAD_VM_LEASE_TOKEN", None)
 
     stdout_path = job_dir / "stdout.log"

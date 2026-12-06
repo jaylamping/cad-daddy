@@ -673,11 +673,29 @@ def test_job_runner_injects_cad_daddy_root_without_overriding_explicit_value(tmp
     monkeypatch.setenv("CAD_DADDY_ROOT", custom_root)
     assert _run_once() == repr(custom_root)
 
-    # 4. When _REPO_ROOT lacks solidworks/sw_instance.py, leave CAD_DADDY_ROOT unset.
+    # 4. Non-editable site-packages layout (pc/ + solidworks/sw_instance.py without cad_daddy.toml) stays unset.
+    site_pkgs = tmp_path / "site-packages"
+    (site_pkgs / "pc").mkdir(parents=True)
+    (site_pkgs / "solidworks").mkdir(parents=True)
+    (site_pkgs / "solidworks" / "sw_instance.py").write_text("", encoding="utf-8")
     monkeypatch.delenv("CAD_DADDY_ROOT", raising=False)
-    monkeypatch.setattr(job_runner, "_REPO_ROOT", tmp_path / "not-a-checkout")
+    monkeypatch.setattr(job_runner, "_REPO_ROOT", site_pkgs)
     assert _run_once() == repr(None)
 
-    # 5. CLI contract advertises CAD_DADDY_ROOT among injected_job_env_vars.
+    # 5. Probe OSError (e.g. PermissionError / share I/O failure) degrades cleanly without wedging job in running.
+    unreadable_root = tmp_path / "unreadable-checkout"
+    orig_is_file = Path.is_file
+
+    def _flaky_is_file(self: Path) -> bool:
+        if self == unreadable_root or unreadable_root in self.parents:
+            raise PermissionError("simulated share probe failure")
+        return orig_is_file(self)
+
+    monkeypatch.setattr(job_runner, "_REPO_ROOT", unreadable_root)
+    monkeypatch.setattr(Path, "is_file", _flaky_is_file)
+    assert _run_once() == repr(None)
+    monkeypatch.setattr(Path, "is_file", orig_is_file)
+
+    # 6. CLI contract advertises CAD_DADDY_ROOT among injected_job_env_vars.
     contract = cli.build_contract(config.load_config(include_user=False))
     assert "CAD_DADDY_ROOT" in contract["injected_job_env_vars"]
