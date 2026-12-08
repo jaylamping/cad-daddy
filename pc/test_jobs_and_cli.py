@@ -706,13 +706,14 @@ def test_cancel_cleanup_detaches_long_running_sw_kill_instead_of_timing_out(tmp_
     import job_runner
 
     logs_dir = tmp_path / "logs"
-    jdir = logs_dir / "jobs" / "20261208-061014-55e60e18"
-    jdir.mkdir(parents=True)
+    cleanup_dir = tmp_path / "runner-cleanup"
+    cleanup_dir.mkdir(parents=True)
     fake_sw_dir = tmp_path / "solidworks"
     fake_sw_dir.mkdir()
     (fake_sw_dir / "sw_kill.py").write_text("# stub\n", encoding="utf-8")
 
-    monkeypatch.setattr(job_runner.os, "name", "nt", raising=False)
+    # Stub SHA lookup so cold git_sha() cache never triggers a git Popen inside append_event().
+    monkeypatch.setattr(jobs, "git_sha", lambda *a, **kw: "deadbeef1234")
     monkeypatch.setattr(job_runner, "_SW_DIR", fake_sw_dir)
     monkeypatch.setenv("CAD_CANCEL_CLEANUP_WAIT_S", "0.25")
 
@@ -737,12 +738,14 @@ def test_cancel_cleanup_detaches_long_running_sw_kill_instead_of_timing_out(tmp_
         popen_calls.append((list(cmd), dict(kw)))
         out = kw.get("stdout")
         if hasattr(out, "write"):
-            out.write("PID 15536 looks orphan; watching it for 300 s before ending it\n")
+            out.write(b"PID 15536 looks orphan; watching it for 300 s before ending it\n")
             out.flush()
         return FakeSlowSwKill()
 
     monkeypatch.setattr(job_runner.subprocess, "Popen", fake_popen_slow)
-    job_runner._cleanup_orphaned_cad_after_force_kill(logs_dir, "20261208-061014-55e60e18", job_dir=jdir)
+    job_runner._cleanup_orphaned_cad_after_force_kill(
+        logs_dir, "20261208-061014-55e60e18", cleanup_log_dir=cleanup_dir, _is_nt=True
+    )
 
     assert not killed
     assert len(popen_calls) == 1
@@ -758,14 +761,42 @@ def test_cancel_cleanup_detaches_long_running_sw_kill_instead_of_timing_out(tmp_
     events = [json.loads(ln) for ln in (logs_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     assert len(events) == 1
     assert events[0]["event"] == "cad_cancel_cleanup"
+    assert events[0]["still_running"] is True
     assert events[0]["detached"] is True
+    assert events[0]["job_breakaway"] is True
     assert events[0]["cleanup_pid"] == 42420
-    assert events[0]["log"] == "cancel_cleanup.log"
+    assert Path(events[0]["log"]).parent == cleanup_dir
+    assert Path(events[0]["log"]).is_file()
     assert "watching it for 300 s" in events[0]["output"]
 
-    # Fast-exiting sw_kill.py with breakaway OSError fallback logs detached=False and rc=0.
+    # When Windows denies breakaway on a slow watch, detached/job_breakaway must report False.
     popen_calls.clear()
     attempts = 0
+
+    def fake_popen_slow_no_breakaway(cmd, **kw):
+        nonlocal attempts
+        attempts += 1
+        popen_calls.append((list(cmd), dict(kw)))
+        if attempts == 1:
+            raise PermissionError("breakaway disallowed by job object")
+        return FakeSlowSwKill()
+
+    monkeypatch.setattr(job_runner.subprocess, "Popen", fake_popen_slow_no_breakaway)
+    job_runner._cleanup_orphaned_cad_after_force_kill(
+        logs_dir, "20261208-061014-55e60e18", cleanup_log_dir=cleanup_dir, _is_nt=True
+    )
+    assert len(popen_calls) == 2
+    assert popen_calls[1][1]["creationflags"] == (no_win | new_pg)
+    events = [json.loads(ln) for ln in (logs_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert events[-1]["event"] == "cad_cancel_cleanup"
+    assert events[-1]["still_running"] is True
+    assert events[-1]["detached"] is False
+    assert events[-1]["job_breakaway"] is False
+
+    # Fast-exiting sw_kill.py with invalid wait env falls back to 5.0 s and unlinks its temp log.
+    popen_calls.clear()
+    fast_dir = tmp_path / "runner-cleanup-fast"
+    fast_dir.mkdir()
 
     class FakeFastSwKill:
         pid = 42421
@@ -775,41 +806,43 @@ def test_cancel_cleanup_detaches_long_running_sw_kill_instead_of_timing_out(tmp_
             assert timeout == pytest.approx(5.0)
             return 0
 
-    def fake_popen_breakaway_fallback(cmd, **kw):
-        nonlocal attempts
-        attempts += 1
+    def fake_popen_fast(cmd, **kw):
         popen_calls.append((list(cmd), dict(kw)))
-        if attempts == 1:
-            raise PermissionError("breakaway disallowed by job object")
         out = kw.get("stdout")
         if hasattr(out, "write"):
-            out.write("ended star.exe PID 777: no SolidWorks above it\n")
+            out.write(b"ended star.exe PID 777: no SolidWorks above it\n")
             out.flush()
         return FakeFastSwKill()
 
     monkeypatch.setenv("CAD_CANCEL_CLEANUP_WAIT_S", "not-a-number")
-    monkeypatch.setattr(job_runner.subprocess, "Popen", fake_popen_breakaway_fallback)
-    job_runner._cleanup_orphaned_cad_after_force_kill(logs_dir, "20261208-061014-55e60e18", job_dir=jdir)
+    monkeypatch.setattr(job_runner.subprocess, "Popen", fake_popen_fast)
+    job_runner._cleanup_orphaned_cad_after_force_kill(
+        logs_dir, "20261208-061014-55e60e18", cleanup_log_dir=fast_dir, _is_nt=True
+    )
 
-    assert len(popen_calls) == 2
-    assert popen_calls[1][1]["creationflags"] == (no_win | new_pg)
     events = [json.loads(ln) for ln in (logs_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     assert events[-1]["event"] == "cad_cancel_cleanup"
+    assert events[-1]["still_running"] is False
     assert events[-1]["detached"] is False
+    assert events[-1]["job_breakaway"] is True
     assert events[-1]["rc"] == 0
     assert "ended star.exe PID 777" in events[-1]["output"]
+    assert list(fast_dir.iterdir()) == []
 
-    # Spawn failure emits cad_cancel_cleanup_error cleanly without raising.
+    # Spawn failure emits cad_cancel_cleanup_error and cleans up its temp log.
     def fake_popen_fail(cmd, **kw):
         raise OSError("spawn failed")
 
     monkeypatch.setattr(job_runner.subprocess, "Popen", fake_popen_fail)
-    job_runner._cleanup_orphaned_cad_after_force_kill(logs_dir, "20261208-061014-55e60e18", job_dir=jdir)
+    job_runner._cleanup_orphaned_cad_after_force_kill(
+        logs_dir, "20261208-061014-55e60e18", cleanup_log_dir=fast_dir, _is_nt=True
+    )
     events = [json.loads(ln) for ln in (logs_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     assert events[-1]["event"] == "cad_cancel_cleanup_error"
     assert "spawn failed" in events[-1]["error"]
+    assert list(fast_dir.iterdir()) == []
 
-    # Missing or invalid job_dir falls back to DEVNULL without error.
+    # Missing/unwritable cleanup_log_dir falls back to DEVNULL without error.
     popen_calls.clear()
 
     def fake_popen_devnull(cmd, **kw):
@@ -817,9 +850,61 @@ def test_cancel_cleanup_detaches_long_running_sw_kill_instead_of_timing_out(tmp_
         return FakeFastSwKill()
 
     monkeypatch.setattr(job_runner.subprocess, "Popen", fake_popen_devnull)
-    job_runner._cleanup_orphaned_cad_after_force_kill(logs_dir, "missing-job-dir")
-    job_runner._cleanup_orphaned_cad_after_force_kill(logs_dir, "../escape")
-    assert len(popen_calls) == 2
-    for _, kw in popen_calls:
-        assert kw["stdout"] is subprocess.DEVNULL
-        assert kw["stderr"] is subprocess.DEVNULL
+    job_runner._cleanup_orphaned_cad_after_force_kill(
+        logs_dir, "missing-log-dir", cleanup_log_dir=tmp_path / "does-not-exist", _is_nt=True
+    )
+    assert len(popen_calls) == 1
+    assert popen_calls[0][1]["stdout"] is subprocess.DEVNULL
+    assert popen_calls[0][1]["stderr"] is subprocess.DEVNULL
+
+
+def test_run_job_forced_cancel_invokes_cleanup_helper(tmp_path: Path, monkeypatch):
+    import job_runner
+
+    logs_dir = tmp_path / "logs"
+    scratch_dir = tmp_path / "scratch"
+    script = tmp_path / "slow.py"
+    script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+
+    monkeypatch.setenv("CAD_LOGS_DIR", str(logs_dir))
+    monkeypatch.setenv("CAD_SCRATCH_DIR", str(scratch_dir))
+    monkeypatch.setenv("CAD_ALLOWED_SCRIPT_ROOTS", str(tmp_path))
+    monkeypatch.setenv("CAD_CANCEL_GRACE_S", "0.05")
+    monkeypatch.setattr(jobs, "git_sha", lambda *a, **kw: "deadbeef1234")
+
+    mf, _ = jobs.create_job(logs_dir, script=str(script), cwd=str(tmp_path), backend="local")
+    jdir = jobs.job_dir(logs_dir, mf["job_id"])
+
+    cleanup_calls: list[tuple[Path, str]] = []
+    monkeypatch.setattr(
+        job_runner,
+        "_cleanup_orphaned_cad_after_force_kill",
+        lambda ldir, jid: cleanup_calls.append((ldir, jid)),
+    )
+
+    orig_term = job_runner._terminate_child_gracefully
+
+    def force_term(proc, grace_s):
+        exited, _ = orig_term(proc, grace_s=0.01)
+        return exited, True
+
+    monkeypatch.setattr(job_runner, "_terminate_child_gracefully", force_term)
+
+    def _trigger_cancel() -> None:
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            cur = jobs.read_job(logs_dir, mf["job_id"], reconcile_lost=False)
+            if cur and cur.get("status") == "running" and cur.get("child_pid"):
+                jobs.request_cancel(logs_dir, mf["job_id"], reason="test forced cancel")
+                return
+            time.sleep(0.02)
+
+    t = threading.Thread(target=_trigger_cancel, daemon=True)
+    t.start()
+    rc = job_runner.run_job(jdir, logs_dir, allowed_roots=[tmp_path])
+    t.join(timeout=5.0)
+
+    assert rc != 0
+    assert cleanup_calls == [(logs_dir, mf["job_id"])]
+    done = jobs.read_job(logs_dir, mf["job_id"], reconcile_lost=False)
+    assert done["status"] == "cancelled"

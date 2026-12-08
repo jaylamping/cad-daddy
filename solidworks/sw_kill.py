@@ -55,11 +55,17 @@ def working(state: str, cpu_s: float, watch_s: float) -> bool:
     return state == "orphan" and cpu_s > 0.1 * watch_s
 
 
-def stays_dead(look, watch_s: float, poll_s: float = 5.0, sleep=time.sleep) -> bool:
+def stays_dead(
+    look,
+    watch_s: float,
+    poll_s: float = 5.0,
+    sleep=time.sleep,
+    expected: str | None = None,
+) -> bool:
     """True if `look()` returns the same dead state on every look for `watch_s` seconds. One look that shows the
-    instance answering, solving, driven or gone ends the watch: it was not dead."""
+    instance answering, solving, driven, changed state, or gone ends the watch: it was not dead."""
     first = look()
-    if first not in DEAD:
+    if first not in DEAD or (expected is not None and first != expected):
         return False
     waited = 0.0
     while waited < watch_s:
@@ -178,7 +184,7 @@ def main(argv: list[str]) -> int:
         if ok and not force:
             print(f"PID {pid} looks {st}; watching it for {WATCH_S[st]} s before ending it")
             cpu0 = _cpu_s(pid)
-            if not stays_dead(lambda p=pid: look(p), WATCH_S[st]):
+            if not stays_dead(lambda p=pid: look(p), WATCH_S[st], expected=st):
                 ok, why = False, f"it was {st} but changed while watched: not dead"
             elif working(st, _cpu_s(pid) - cpu0, WATCH_S[st]):
                 ok, why = False, "it used CPU all through the watch: something is driving it; --force to end it"

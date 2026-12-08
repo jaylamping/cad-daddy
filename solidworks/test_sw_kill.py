@@ -36,6 +36,8 @@ def test_a_dead_looking_instance_is_watched_before_it_is_ended():
     looks = iter(["orphan"] * 10 + ["busy"] + ["orphan"] * 60)  # a mesh that answered once
     assert not sw_kill.stays_dead(lambda: next(looks), 300, sleep=nap)
     assert sw_kill.stays_dead(lambda: "zombie", 20, sleep=nap)
+    assert sw_kill.stays_dead(lambda: "zombie", 20, sleep=nap, expected="zombie")
+    assert not sw_kill.stays_dead(lambda: "orphan", 20, sleep=nap, expected="zombie")
     assert not sw_kill.stays_dead(lambda: "idle", 20, sleep=nap)
     # A mesh for an unrecorded client never answers (19 minutes seen), but it burns a core; a half-closed one does too.
     assert sw_kill.working("orphan", 290, 300) and not sw_kill.working("orphan", 3, 300)
