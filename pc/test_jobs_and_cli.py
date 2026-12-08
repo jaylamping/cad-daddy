@@ -699,3 +699,127 @@ def test_job_runner_injects_cad_daddy_root_without_overriding_explicit_value(tmp
     # 6. CLI contract advertises CAD_DADDY_ROOT among injected_job_env_vars.
     contract = cli.build_contract(config.load_config(include_user=False))
     assert "CAD_DADDY_ROOT" in contract["injected_job_env_vars"]
+
+
+def test_cancel_cleanup_detaches_long_running_sw_kill_instead_of_timing_out(tmp_path: Path, monkeypatch):
+    import subprocess
+    import job_runner
+
+    logs_dir = tmp_path / "logs"
+    jdir = logs_dir / "jobs" / "20261208-061014-55e60e18"
+    jdir.mkdir(parents=True)
+    fake_sw_dir = tmp_path / "solidworks"
+    fake_sw_dir.mkdir()
+    (fake_sw_dir / "sw_kill.py").write_text("# stub\n", encoding="utf-8")
+
+    monkeypatch.setattr(job_runner.os, "name", "nt", raising=False)
+    monkeypatch.setattr(job_runner, "_SW_DIR", fake_sw_dir)
+    monkeypatch.setenv("CAD_CANCEL_CLEANUP_WAIT_S", "0.25")
+
+    popen_calls: list[tuple[list[str], dict[str, object]]] = []
+    killed: list[str] = []
+
+    class FakeSlowSwKill:
+        pid = 42420
+        returncode = None
+
+        def wait(self, timeout=None):
+            assert timeout == pytest.approx(0.25)
+            raise subprocess.TimeoutExpired(cmd=["python", "sw_kill.py", "--dead"], timeout=timeout)
+
+        def terminate(self):
+            killed.append("terminate")
+
+        def kill(self):
+            killed.append("kill")
+
+    def fake_popen_slow(cmd, **kw):
+        popen_calls.append((list(cmd), dict(kw)))
+        out = kw.get("stdout")
+        if hasattr(out, "write"):
+            out.write("PID 15536 looks orphan; watching it for 300 s before ending it\n")
+            out.flush()
+        return FakeSlowSwKill()
+
+    monkeypatch.setattr(job_runner.subprocess, "Popen", fake_popen_slow)
+    job_runner._cleanup_orphaned_cad_after_force_kill(logs_dir, "20261208-061014-55e60e18", job_dir=jdir)
+
+    assert not killed
+    assert len(popen_calls) == 1
+    cmd0, kw0 = popen_calls[0]
+    assert "-u" in cmd0 and "--dead" in cmd0
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    new_pg = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+    assert kw0["creationflags"] == (no_win | new_pg | breakaway)
+    assert kw0["stdin"] is subprocess.DEVNULL
+    assert kw0["close_fds"] is True
+
+    events = [json.loads(ln) for ln in (logs_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(events) == 1
+    assert events[0]["event"] == "cad_cancel_cleanup"
+    assert events[0]["detached"] is True
+    assert events[0]["cleanup_pid"] == 42420
+    assert events[0]["log"] == "cancel_cleanup.log"
+    assert "watching it for 300 s" in events[0]["output"]
+
+    # Fast-exiting sw_kill.py with breakaway OSError fallback logs detached=False and rc=0.
+    popen_calls.clear()
+    attempts = 0
+
+    class FakeFastSwKill:
+        pid = 42421
+        returncode = 0
+
+        def wait(self, timeout=None):
+            assert timeout == pytest.approx(5.0)
+            return 0
+
+    def fake_popen_breakaway_fallback(cmd, **kw):
+        nonlocal attempts
+        attempts += 1
+        popen_calls.append((list(cmd), dict(kw)))
+        if attempts == 1:
+            raise PermissionError("breakaway disallowed by job object")
+        out = kw.get("stdout")
+        if hasattr(out, "write"):
+            out.write("ended star.exe PID 777: no SolidWorks above it\n")
+            out.flush()
+        return FakeFastSwKill()
+
+    monkeypatch.setenv("CAD_CANCEL_CLEANUP_WAIT_S", "not-a-number")
+    monkeypatch.setattr(job_runner.subprocess, "Popen", fake_popen_breakaway_fallback)
+    job_runner._cleanup_orphaned_cad_after_force_kill(logs_dir, "20261208-061014-55e60e18", job_dir=jdir)
+
+    assert len(popen_calls) == 2
+    assert popen_calls[1][1]["creationflags"] == (no_win | new_pg)
+    events = [json.loads(ln) for ln in (logs_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert events[-1]["event"] == "cad_cancel_cleanup"
+    assert events[-1]["detached"] is False
+    assert events[-1]["rc"] == 0
+    assert "ended star.exe PID 777" in events[-1]["output"]
+
+    # Spawn failure emits cad_cancel_cleanup_error cleanly without raising.
+    def fake_popen_fail(cmd, **kw):
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(job_runner.subprocess, "Popen", fake_popen_fail)
+    job_runner._cleanup_orphaned_cad_after_force_kill(logs_dir, "20261208-061014-55e60e18", job_dir=jdir)
+    events = [json.loads(ln) for ln in (logs_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert events[-1]["event"] == "cad_cancel_cleanup_error"
+    assert "spawn failed" in events[-1]["error"]
+
+    # Missing or invalid job_dir falls back to DEVNULL without error.
+    popen_calls.clear()
+
+    def fake_popen_devnull(cmd, **kw):
+        popen_calls.append((list(cmd), dict(kw)))
+        return FakeFastSwKill()
+
+    monkeypatch.setattr(job_runner.subprocess, "Popen", fake_popen_devnull)
+    job_runner._cleanup_orphaned_cad_after_force_kill(logs_dir, "missing-job-dir")
+    job_runner._cleanup_orphaned_cad_after_force_kill(logs_dir, "../escape")
+    assert len(popen_calls) == 2
+    for _, kw in popen_calls:
+        assert kw["stdout"] is subprocess.DEVNULL
+        assert kw["stderr"] is subprocess.DEVNULL
