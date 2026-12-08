@@ -111,7 +111,10 @@ def _safe_update(logs_dir: Path, job_id: str, **fields: object) -> None:
 
 def _open_exclusive_cleanup_log(base_dir: Path | None = None) -> tuple[Path | None, object | None]:
     """Create a fresh runner-owned cleanup log exclusively (no symlink follow, append-safe)."""
-    root = Path(tempfile.gettempdir()) if base_dir is None else base_dir
+    try:
+        root = Path(tempfile.gettempdir()) if base_dir is None else base_dir
+    except OSError:
+        return None, None
     open_flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_APPEND | getattr(os, "O_BINARY", 0)
     for _ in range(8):
         candidate = root / f"cad_cancel_cleanup_{os.getpid()}_{secrets.token_hex(8)}.log"
@@ -221,6 +224,8 @@ def _cleanup_orphaned_cad_after_force_kill(
             rc = proc.wait(timeout=grace_s)
         except subprocess.TimeoutExpired:
             keep_log = cleanup_log is not None
+            # Do not seek/read log_f while the child is still alive: on Windows the duplicated
+            # handle shares a file pointer with the child's stdout/stderr.
             append_event(
                 logs_dir,
                 "cad_cancel_cleanup",
@@ -231,7 +236,7 @@ def _cleanup_orphaned_cad_after_force_kill(
                     "job_breakaway": broke_away,
                     "cleanup_pid": int(proc.pid),
                     "log": str(cleanup_log) if cleanup_log is not None else "",
-                    "output": _read_open_cleanup_snippet(log_f),
+                    "output": "",
                 },
             )
             return

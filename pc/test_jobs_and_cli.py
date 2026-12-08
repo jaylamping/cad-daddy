@@ -767,7 +767,9 @@ def test_cancel_cleanup_detaches_long_running_sw_kill_instead_of_timing_out(tmp_
     assert events[0]["cleanup_pid"] == 42420
     assert Path(events[0]["log"]).parent == cleanup_dir
     assert Path(events[0]["log"]).is_file()
-    assert "watching it for 300 s" in events[0]["output"]
+    # Timeout path must not seek/read the shared live handle while sw_kill.py is still running.
+    assert events[0]["output"] == ""
+    assert "watching it for 300 s" in Path(events[0]["log"]).read_text(encoding="utf-8")
 
     # When Windows denies breakaway on a slow watch, detached/job_breakaway must report False.
     popen_calls.clear()
@@ -842,7 +844,7 @@ def test_cancel_cleanup_detaches_long_running_sw_kill_instead_of_timing_out(tmp_
     assert "spawn failed" in events[-1]["error"]
     assert list(fast_dir.iterdir()) == []
 
-    # Missing/unwritable cleanup_log_dir falls back to DEVNULL without error.
+    # Missing/unwritable cleanup_log_dir or failed tempdir discovery falls back to DEVNULL without error.
     popen_calls.clear()
 
     def fake_popen_devnull(cmd, **kw):
@@ -853,9 +855,16 @@ def test_cancel_cleanup_detaches_long_running_sw_kill_instead_of_timing_out(tmp_
     job_runner._cleanup_orphaned_cad_after_force_kill(
         logs_dir, "missing-log-dir", cleanup_log_dir=tmp_path / "does-not-exist", _is_nt=True
     )
-    assert len(popen_calls) == 1
-    assert popen_calls[0][1]["stdout"] is subprocess.DEVNULL
-    assert popen_calls[0][1]["stderr"] is subprocess.DEVNULL
+    monkeypatch.setattr(
+        job_runner.tempfile,
+        "gettempdir",
+        lambda: (_ for _ in ()).throw(FileNotFoundError("no usable temp dir")),
+    )
+    job_runner._cleanup_orphaned_cad_after_force_kill(logs_dir, "no-tempdir", _is_nt=True)
+    assert len(popen_calls) == 2
+    for _, kw in popen_calls:
+        assert kw["stdout"] is subprocess.DEVNULL
+        assert kw["stderr"] is subprocess.DEVNULL
 
 
 def test_run_job_forced_cancel_invokes_cleanup_helper(tmp_path: Path, monkeypatch):
