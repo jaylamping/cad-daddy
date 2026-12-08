@@ -16,11 +16,14 @@ Responsibilities:
 from __future__ import annotations
 
 import argparse
+import math
 import os
+import secrets
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -106,29 +109,219 @@ def _safe_update(logs_dir: Path, job_id: str, **fields: object) -> None:
         pass
 
 
-def _cleanup_orphaned_cad_after_force_kill(logs_dir: Path, job_id: str) -> None:
-    """On Windows, clean up any dead/half-closed SolidWorks instance left behind after a forced kill."""
-    if os.name != "nt":
+MAX_CANCEL_CLEANUP_WAIT_S = 60.0
+
+
+def _open_exclusive_cleanup_log(
+    base_dir: Path | None = None,
+    *,
+    fallback_dir: Path | None = None,
+) -> tuple[Path | None, object | None]:
+    """Create a fresh runner-owned cleanup log exclusively (no symlink follow, append-safe)."""
+    candidates: list[Path] = []
+    if base_dir is not None:
+        candidates.append(base_dir)
+    if fallback_dir is not None and fallback_dir not in candidates:
+        candidates.append(fallback_dir)
+    if not candidates:
+        try:
+            candidates.append(Path(tempfile.gettempdir()))
+        except OSError:
+            return None, None
+
+    open_flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_APPEND | getattr(os, "O_BINARY", 0)
+    for root in candidates:
+        try:
+            if root.is_symlink() or not root.is_dir():
+                continue
+        except OSError:
+            continue
+        for _ in range(8):
+            candidate = root / f"cad_cancel_cleanup_{os.getpid()}_{secrets.token_hex(8)}.log"
+            try:
+                fd = os.open(candidate, open_flags, 0o600)
+            except FileExistsError:
+                continue
+            except OSError:
+                break
+            try:
+                return candidate, os.fdopen(fd, "w+b")
+            except OSError:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                try:
+                    candidate.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                break
+    return None, None
+
+
+def _read_open_cleanup_snippet(log_f: object | None) -> str:
+    if log_f is None:
+        return ""
+    try:
+        log_f.flush()  # type: ignore[attr-defined]
+        log_f.seek(0)  # type: ignore[attr-defined]
+        raw = log_f.read(4096)  # type: ignore[attr-defined]
+        return raw.decode("utf-8", errors="replace").strip()[:300]
+    except OSError:
+        return ""
+
+
+def _cancel_cleanup_wait_s(wait_s: float | None = None) -> float:
+    default_wait = 5.0
+    raw: object = os.environ.get("CAD_CANCEL_CLEANUP_WAIT_S", str(default_wait)) if wait_s is None else wait_s
+    try:
+        parsed = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default_wait
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return default_wait
+    return min(parsed, MAX_CANCEL_CLEANUP_WAIT_S)
+
+
+def _cleanup_orphaned_cad_after_force_kill(
+    logs_dir: Path,
+    job_id: str,
+    *,
+    wait_s: float | None = None,
+    cleanup_log_dir: Path | None = None,
+    _is_nt: bool | None = None,
+    _use_win_flags: bool | None = None,
+) -> None:
+    """On Windows, clean up any dead/half-closed SolidWorks instance left behind after a forced kill.
+
+    ``sw_kill.py --dead --skip-live-owners`` watches zombie instances for 20 s and orphan instances for
+    300 s before ending them while protecting unrelated live sessions. Spawn it requesting
+    ``CREATE_BREAKAWAY_FROM_JOB`` (falling back to ``CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP``)
+    and wait only a bounded grace window (<= 60 s) so quick cleanups report inline while long watches
+    continue in the background and emit ``cad_cancel_cleanup_finished`` upon exit.
+    """
+    is_nt = os.name == "nt" if _is_nt is None else _is_nt
+    if not is_nt:
         return
     sw_kill = _SW_DIR / "sw_kill.py"
     if not sw_kill.is_file():
         return
+    grace_s = _cancel_cleanup_wait_s(wait_s)
+    cmd = [
+        _windows_console_python(sys.executable, _is_nt=is_nt),
+        "-u",
+        str(sw_kill),
+        "--dead",
+        "--skip-live-owners",
+        "--job-id",
+        str(job_id),
+        "--logs-dir",
+        str(logs_dir),
+    ]
+    use_flags = is_nt if _use_win_flags is None else _use_win_flags
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    new_pg = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+    flags = no_win | new_pg
+    popen_kwargs: dict[str, object] = {
+        "stdin": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if cleanup_log_dir is not None:
+        cleanup_log, log_f = _open_exclusive_cleanup_log(cleanup_log_dir)
+    else:
+        job_log_dir = logs_dir / "jobs" / str(job_id)
+        temp_fallback: Path | None = None
+        try:
+            temp_fallback = Path(tempfile.gettempdir())
+        except OSError:
+            temp_fallback = None
+        cleanup_log, log_f = _open_exclusive_cleanup_log(job_log_dir, fallback_dir=temp_fallback)
+    keep_log = False
     try:
-        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        res = subprocess.run(
-            [_windows_console_python(sys.executable), str(sw_kill), "--dead"],
-            text=True,
-            capture_output=True,
-            timeout=30,
-            creationflags=no_win,
-        )
+        out_stream = log_f if log_f is not None else subprocess.DEVNULL
+        err_stream = subprocess.STDOUT if log_f is not None else subprocess.DEVNULL
+        broke_away = True
+        cleanup_started_at = round(time.time(), 3)
+        if use_flags:
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=out_stream,
+                    stderr=err_stream,
+                    creationflags=flags | breakaway,
+                    **popen_kwargs,
+                )
+            except OSError:
+                broke_away = False
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=out_stream,
+                    stderr=err_stream,
+                    creationflags=flags,
+                    **popen_kwargs,
+                )
+        else:
+            broke_away = False
+            proc = subprocess.Popen(
+                cmd,
+                stdout=out_stream,
+                stderr=err_stream,
+                start_new_session=True,
+                **popen_kwargs,
+            )
+
+        try:
+            rc = proc.wait(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            keep_log = cleanup_log is not None
+            # Do not seek/read log_f while the child is still alive: on Windows the duplicated
+            # handle shares a file pointer with the child's stdout/stderr.
+            append_event(
+                logs_dir,
+                "cad_cancel_cleanup",
+                {
+                    "job_id": job_id,
+                    "still_running": True,
+                    "detached": True,
+                    "breakaway_requested": broke_away,
+                    "job_breakaway": broke_away,
+                    "cleanup_pid": int(proc.pid),
+                    "cleanup_started_at": cleanup_started_at,
+                    "log": str(cleanup_log) if cleanup_log is not None else "",
+                    "output": "",
+                },
+            )
+            return
+
         append_event(
             logs_dir,
             "cad_cancel_cleanup",
-            {"job_id": job_id, "rc": res.returncode, "output": (res.stdout or res.stderr or "").strip()[:300]},
+            {
+                "job_id": job_id,
+                "rc": int(rc),
+                "still_running": False,
+                "detached": False,
+                "breakaway_requested": broke_away,
+                "job_breakaway": broke_away,
+                "cleanup_pid": int(proc.pid),
+                "cleanup_started_at": cleanup_started_at,
+                "output": _read_open_cleanup_snippet(log_f),
+            },
         )
     except Exception as exc:
         append_event(logs_dir, "cad_cancel_cleanup_error", {"job_id": job_id, "error": str(exc)})
+    finally:
+        if log_f is not None:
+            try:
+                log_f.close()  # type: ignore[attr-defined]
+            except OSError:
+                pass
+        if not keep_log and cleanup_log is not None:
+            try:
+                cleanup_log.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _kill_windows_tree(pid: int) -> None:
