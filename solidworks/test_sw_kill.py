@@ -183,3 +183,54 @@ def test_dead_sweep_lock_serializes_concurrent_sweeps_and_emits_finished_event(t
     assert events[1]["job_id"] == "job-done"
     assert events[1]["ended_pids"] == [5003]
     assert events[1]["skipped_locked"] is False
+
+
+def test_dead_sweep_lock_preserves_fresh_empty_lock_rescan_and_exception_rc(tmp_path: Path, monkeypatch):
+    import psutil
+
+    # 1. Fresh empty lock file (creator hasn't written token yet) MUST NOT be stolen as stale.
+    fresh_claims = tmp_path / "fresh_claims"
+    fresh_claims.mkdir()
+    (fresh_claims / "sw_kill_dead.lock").write_text("", encoding="utf-8")
+    with sw_kill._dead_sweep_lock(fresh_claims, psutil, empty_grace_s=5.0) as (got_lock, _):
+        assert got_lock is False
+
+    # 2. Overlapping cancel of Job B during Sweep A writes sw_kill_dead.rescan; Sweep A rescans and ends B.
+    b_alive = [True]
+    rows_state = [[(6001, 120, 10, 0, 500, False), (6002, 120, 10, 0, 500, False)]]
+    claims_dir, dropped, kill_calls = _install_fake_sw_env(
+        monkeypatch,
+        tmp_path / "overlap",
+        rows=rows_state[0],
+        owner_alive=lambda pid: b_alive[0] if pid == 6002 else False,
+    )
+    fake_sw = sys.modules["sw_instance"]
+    fake_sw.status = lambda: list(rows_state[0])
+
+    def _kill_and_overlap(pid, started):
+        kill_calls.append((pid, started))
+        rows_state[0] = [r for r in rows_state[0] if r[0] != pid]
+        if pid == 6001:
+            # Simulate Job B being force-cancelled while Sweep A holds the lock -> Sweep B queues rescan.
+            b_alive[0] = False
+            assert sw_kill.main(["--dead", "--skip-live-owners"]) == 0
+            assert (claims_dir / "sw_kill_dead.rescan").is_file()
+        return [pid]
+
+    fake_sw.kill_tree = _kill_and_overlap
+    monkeypatch.setattr(sw_kill, "stays_dead", lambda *a, **kw: True)
+    assert sw_kill.main(["--dead", "--skip-live-owners"]) == 0
+    assert [p for p, _ in kill_calls] == [6001, 6002]
+    assert dropped == [6001, 6002]
+    assert not (claims_dir / "sw_kill_dead.rescan").exists()
+
+    # 3. Uncaught exception during sweep emits rc=1 (never rc=0) in cad_cancel_cleanup_finished.
+    logs_dir = tmp_path / "err_logs"
+    _install_fake_sw_env(monkeypatch, tmp_path / "err", rows=[])
+    sys.modules["sw_instance"].status = lambda: (_ for _ in ()).throw(OSError("status boom"))
+    with pytest.raises(OSError, match="status boom"):
+        sw_kill.main(["--dead", "--job-id", "job-boom", "--logs-dir", str(logs_dir)])
+    ev = json.loads((logs_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert ev["event"] == "cad_cancel_cleanup_finished"
+    assert ev["job_id"] == "job-boom"
+    assert ev["rc"] == 1

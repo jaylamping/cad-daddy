@@ -160,7 +160,7 @@ def _process_matches(psutil_mod, pid: int, started_repr: str) -> bool:
 
 
 @contextmanager
-def _dead_sweep_lock(claims_dir: Path, psutil_mod):
+def _dead_sweep_lock(claims_dir: Path, psutil_mod, *, empty_grace_s: float = 5.0):
     """Serialize machine-wide `--dead` sweeps so concurrent forced cancels do not stack duplicate watches."""
     claims_dir.mkdir(parents=True, exist_ok=True)
     lock_path = claims_dir / "sw_kill_dead.lock"
@@ -182,12 +182,17 @@ def _dead_sweep_lock(claims_dir: Path, psutil_mod):
             break
         except FileExistsError:
             try:
+                st = lock_path.stat()
                 raw = lock_path.read_text(encoding="utf-8", errors="ignore").strip()
                 parts = raw.split(None, 1)
                 if len(parts) == 2 and parts[0].isdigit() and _process_matches(psutil_mod, int(parts[0]), parts[1]):
                     yield False, int(parts[0])
                     return
-                # Holder exited or lock file is corrupt: re-verify before unlinking stale lock.
+                # Never treat a freshly created empty/partial lock file as stale (creator may still be writing token).
+                if not (len(parts) == 2 and parts[0].isdigit()) and (time.time() - st.st_mtime) < empty_grace_s:
+                    yield False, None
+                    return
+                # Holder exited or corrupt lock outlived grace period: re-verify before unlinking stale lock.
                 if lock_path.exists() and lock_path.read_text(encoding="utf-8", errors="ignore").strip() == raw:
                     lock_path.unlink(missing_ok=True)
             except OSError:
@@ -373,15 +378,32 @@ def main(argv: list[str]) -> int:
     try:
         if what == "--dead":
             claims_path = Path(str(sw._claims().claims_dir()))
+            rescan_path = claims_path / "sw_kill_dead.rescan"
             with _dead_sweep_lock(claims_path, psutil) as (got_lock, holder_pid):
                 if not got_lock:
                     skipped_locked = True
-                    print(f"another --dead sweep is already running (PID {holder_pid})")
+                    # Signal the active sweep to perform one follow-up pass so an overlapping cancellation is never lost.
+                    try:
+                        rescan_path.write_text(f"{os.getpid()} {time.time():.3f}\n", encoding="utf-8")
+                    except OSError:
+                        pass
+                    print(f"another --dead sweep is already running (PID {holder_pid}); queued rescan")
                     return 0
-                code = _run_sweep()
+                for _ in range(3):
+                    try:
+                        rescan_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    pass_rc = _run_sweep()
+                    code = max(code, pass_rc)
+                    if not rescan_path.exists():
+                        break
                 return code
         code = _run_sweep()
         return code
+    except BaseException:
+        code = 1
+        raise
     finally:
         _emit_cleanup_finished(logs_dir, job_id, rc=code, ended_pids=ended_pids, skipped_locked=skipped_locked)
 
