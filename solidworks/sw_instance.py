@@ -509,7 +509,8 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
 
     A COM call has no timeout: when a hidden dialog holds the instance the script waits for ever and says nothing
     (the Welcome dialog under a first STEP import, 2026-11-15, found only by hand). The watch looks every few seconds at
-    the processor time this script has used; when the script has used next to none for stall_s seconds, is not
+    the processor time this script has used and whether the watched thread's call stack has moved; when the script has
+    used next to no processor time and stayed at the exact same call stack for stall_s seconds, is not
     standing in a wait of its own (a sleep() loop, a child process, an event), and the instance is neither solving nor using a core (a long mesh
     or rebuild does), it writes stall_<pid>_<time>.txt into folder: where the script stands, the
     instance's windows and dialog texts, and the end of its hidden-window log. One report per stall, one log line, and
@@ -569,23 +570,51 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
         except psutil.Error:
             return False
 
+    def _stack_sig(self):
+        """Compact identity of the watched thread's call stack, or None if the thread is gone.
+
+        Stores only primitive values (no frame or code references) so polling never pins stack frames.
+        """
+        frame = sys._current_frames().get(self.tid)
+        if frame is None:
+            return None
+        sig = []
+        while frame is not None:
+            code = frame.f_code
+            sig.append((id(frame), id(code), code.co_filename, code.co_firstlineno, frame.f_lasti))
+            frame = frame.f_back
+        return tuple(sig)
+
     def _run(self):
         def cpu():  # the script's processor time: the process's less this thread's, or a report would read as progress
             return time.process_time() - time.thread_time()
 
-        seen, at, since, told = cpu(), time.time(), time.time(), False
+        seen, at, since, told = cpu(), time.monotonic(), time.monotonic(), False
+        last_sig = self._stack_sig()
         while not self._stop.wait(self.poll):
             try:
-                used, now = cpu() - seen, time.time()
-                seen, busy, at = seen + used, used > 0.02 * (now - at), now
-                if busy:  # the script is computing or making calls that come back
-                    since, told = now, False
+                used, now = cpu() - seen, time.monotonic()
+                elapsed = max(0.0, now - at)
+                seen, busy, at = seen + used, used > 0.02 * elapsed, now
+                sig = self._stack_sig()
+                if sig is None:
+                    last_sig, since, told = None, now, False
+                    continue
+                if busy or sig != last_sig:  # the script is computing or making calls that come back
+                    last_sig, since, told = sig, now, False
                     continue
                 idle = now - since
                 if idle < self.stall_s or told:
                     continue
                 if self._waiting_on_purpose() or self._working():  # waiting on purpose, or SolidWorks is at work
                     since = now
+                    continue
+                if self._stop.is_set():
+                    break
+                # _working() samples CPU for 1 s: re-check in case the call already returned during that sample
+                sig_after = self._stack_sig()
+                if sig_after is None or sig_after != last_sig:
+                    last_sig, since, told = sig_after, time.monotonic(), False
                     continue
                 told = True
                 self._report(idle)
