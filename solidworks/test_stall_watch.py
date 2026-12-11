@@ -162,15 +162,22 @@ def test_aliased_frame_loop_with_active_solidworks_does_not_false_stall_and_rear
 
 
 def test_stuck_native_call_with_low_rate_cpu_trickle_still_reports_at_stall_s(sw_instance_mod, tmp_path, monkeypatch):
-    """Tiny background CPU trickle (e.g. 6 ms/min inside a stuck STA COM call) with a frozen stack and
-    idle SolidWorks must not suppress stall detection."""
-    watch, mono, _wall, cpu_proc, reports = _make_watch(sw_instance_mod, tmp_path, monkeypatch, stall_s=180.0, poll=5.0)
+    """Tiny background CPU trickle (6 ms/min inside a stuck STA COM call) with a frozen stack, idle SolidWorks,
+    and active watcher-thread CPU subtracted via time.thread_time() must still report at stall_s."""
+    watch, mono, _wall, _cpu_proc, reports = _make_watch(sw_instance_mod, tmp_path, monkeypatch, stall_s=180.0, poll=5.0)
     frozen = ((101, 201, "inspect_steps.py", 44, 18),)
+    script_cpu = [10.0]
+    watcher_thread_cpu = [1.0]
     sw_cpu = [20.0]
 
+    monkeypatch.setattr(sw_instance_mod.time, "process_time", lambda: script_cpu[0] + watcher_thread_cpu[0])
+    monkeypatch.setattr(sw_instance_mod.time, "thread_time", lambda: watcher_thread_cpu[0])
+
     def on_poll(poll_idx: int):
-        # 6 ms per minute = 0.5 ms per 5 s poll (0.01% Python CPU), SolidWorks <1% CPU.
-        cpu_proc[0] += 0.0005
+        # 6 ms per minute = 0.5 ms per 5 s poll (0.01% script CPU), while the watcher thread burns
+        # 0.25 s per 5 s poll (5% > 2%) which must be subtracted out via time.thread_time(); SW <1% CPU.
+        script_cpu[0] += 0.0005
+        watcher_thread_cpu[0] += 0.25
         sw_cpu[0] += 0.02
 
     monkeypatch.setattr(watch, "_stack_sig", lambda: frozen)
@@ -308,6 +315,172 @@ def test_exit_during_recheck_or_report_probe_suppresses_write_and_never_blocks(s
     assert watch.reports == []
     assert list(tmp_path.glob("stall_*.txt")) == []
     assert said == []
+
+
+def test_exit_during_report_formatting_suppresses_all_outputs_and_never_blocks(sw_instance_mod, tmp_path, monkeypatch):
+    """If __exit__() runs while _report() is formatting text after probes finish, nothing is written or logged."""
+    claims_dir = tmp_path / "claims"
+    watch = sw_instance_mod.stall_watch(pid=3152, folder=tmp_path, stall_s=20.0, poll=5.0)
+    watch.tid = threading.get_ident()
+    watch._stop = threading.Event()
+
+    entered_format = threading.Event()
+    release_format = threading.Event()
+    said: list[str] = []
+
+    def blocking_format_list(_stack):
+        entered_format.set()
+        release_format.wait(5.0)
+        return ["  File 'swk.py', line 350"]
+
+    monkeypatch.setattr(watch, "_stack_sig", lambda: ((101, 201, "swk.py", 350, 42),))
+    monkeypatch.setattr(watch, "_sw_cpu", lambda: 10.0)
+    monkeypatch.setattr(sw_instance_mod.time, "process_time", lambda: 10.0)
+    monkeypatch.setattr(sw_instance_mod.time, "thread_time", lambda: 0.0)
+    monkeypatch.setattr(sw_instance_mod, "windows", lambda _pid: [])
+    monkeypatch.setattr(sw_instance_mod, "answers", lambda _pid: True)
+    monkeypatch.setattr(sw_instance_mod, "hider_log", lambda _pid: str(tmp_path / "missing.log"))
+    monkeypatch.setattr(sw_instance_mod, "_holds_solve_lock", lambda: "")
+    monkeypatch.setattr(sw_instance_mod, "_claims", lambda: types.SimpleNamespace(claims_dir=lambda: str(claims_dir)))
+    monkeypatch.setattr(sw_instance_mod.traceback, "format_list", blocking_format_list)
+    monkeypatch.setattr(sw_instance_mod, "_say", lambda *a: said.append(" ".join(str(x) for x in a)))
+
+    t = threading.Thread(target=watch._report, args=(180.0,), daemon=True)
+    t.start()
+    try:
+        assert entered_format.wait(5.0)
+        t0 = time.monotonic()
+        watch.__exit__(None, None, None)
+        assert time.monotonic() - t0 < 0.2
+    finally:
+        release_format.set()
+        t.join(5.0)
+
+    assert watch.reports == []
+    assert list(tmp_path.glob("stall_*.txt")) == []
+    assert not (claims_dir / "runs.log").exists()
+    assert said == []
+
+
+def test_exit_during_report_publish_waits_so_no_output_occurs_after_exit(sw_instance_mod, tmp_path, monkeypatch):
+    """If _report() already entered its publish critical section before __exit__(), __exit__() waits for publish
+    to finish so no stall file, runs.log entry, or STALLED line is ever emitted after __exit__() returns."""
+    claims_dir = tmp_path / "claims"
+    watch = sw_instance_mod.stall_watch(pid=3152, folder=tmp_path, stall_s=20.0, poll=5.0)
+    watch.tid = threading.get_ident()
+    watch._stop = threading.Event()
+
+    entered_write = threading.Event()
+    release_write = threading.Event()
+    exit_returned = threading.Event()
+    events: list[str] = []
+
+    orig_write_text = Path.write_text
+
+    def slow_write_text(self_path, data, *args, **kwargs):
+        if self_path.parent == tmp_path and self_path.name.startswith("stall_"):
+            entered_write.set()
+            release_write.wait(5.0)
+            events.append("write_text")
+        return orig_write_text(self_path, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", slow_write_text)
+    monkeypatch.setattr(watch, "_stack_sig", lambda: ((101, 201, "swk.py", 350, 42),))
+    monkeypatch.setattr(watch, "_sw_cpu", lambda: 10.0)
+    monkeypatch.setattr(sw_instance_mod.time, "process_time", lambda: 10.0)
+    monkeypatch.setattr(sw_instance_mod.time, "thread_time", lambda: 0.0)
+    monkeypatch.setattr(sw_instance_mod, "windows", lambda _pid: [])
+    monkeypatch.setattr(sw_instance_mod, "answers", lambda _pid: True)
+    monkeypatch.setattr(sw_instance_mod, "hider_log", lambda _pid: str(tmp_path / "missing.log"))
+    monkeypatch.setattr(sw_instance_mod, "_holds_solve_lock", lambda: "")
+    monkeypatch.setattr(sw_instance_mod, "_claims", lambda: types.SimpleNamespace(claims_dir=lambda: str(claims_dir)))
+    monkeypatch.setattr(sw_instance_mod, "_say", lambda *a: events.append("say"))
+
+    report_thread = threading.Thread(target=watch._report, args=(180.0,), daemon=True)
+    report_thread.start()
+    try:
+        assert entered_write.wait(5.0)
+
+        def call_exit():
+            watch.__exit__(None, None, None)
+            events.append("exit_returned")
+            exit_returned.set()
+
+        exit_thread = threading.Thread(target=call_exit, daemon=True)
+        exit_thread.start()
+        try:
+            # __exit__ must wait until the in-flight publish finishes.
+            assert not exit_returned.wait(0.05)
+            release_write.set()
+            assert exit_returned.wait(5.0)
+        finally:
+            release_write.set()
+            exit_thread.join(5.0)
+    finally:
+        release_write.set()
+        report_thread.join(5.0)
+
+    assert events == ["write_text", "say", "exit_returned"]
+    assert len(watch.reports) == 1
+    assert (claims_dir / "runs.log").exists()
+
+
+@pytest.mark.parametrize("mode", ["stack", "python_cpu", "sw_cpu"])
+def test_progress_during_report_probes_suppresses_report_and_rearms(sw_instance_mod, tmp_path, monkeypatch, mode):
+    """If the blocked COM call returns and makes progress while windows()/answers() runs in _report(),
+    _report() aborts without writing/logging and _run() resets so a later genuine stall still reports."""
+    claims_dir = tmp_path / "claims"
+    wall_clock = [1_700_000_000.0]
+    mono_clock = [1000.0]
+    cpu_proc = [10.0]
+    sw_cpu = [20.0]
+    sig = [((1, 10, "swk.py", 350, 12),)]
+    said: list[str] = []
+    probe_calls = [0]
+
+    monkeypatch.setattr(sw_instance_mod.time, "time", lambda: wall_clock[0])
+    monkeypatch.setattr(sw_instance_mod.time, "monotonic", lambda: mono_clock[0])
+    monkeypatch.setattr(sw_instance_mod.time, "process_time", lambda: cpu_proc[0])
+    monkeypatch.setattr(sw_instance_mod.time, "thread_time", lambda: 0.0)
+    monkeypatch.setattr(sw_instance_mod, "windows", lambda _pid: [])
+    monkeypatch.setattr(sw_instance_mod, "hider_log", lambda _pid: str(tmp_path / "missing.log"))
+    monkeypatch.setattr(sw_instance_mod, "_holds_solve_lock", lambda: "")
+    monkeypatch.setattr(sw_instance_mod, "_claims", lambda: types.SimpleNamespace(claims_dir=lambda: str(claims_dir)))
+    monkeypatch.setattr(sw_instance_mod, "_say", lambda *a: said.append(" ".join(str(x) for x in a)))
+
+    def fake_answers(_pid):
+        probe_calls[0] += 1
+        mono_clock[0] += 2.0  # answers() SendMessageTimeoutW took 2 s
+        if probe_calls[0] == 1:
+            if mode == "stack":
+                sig[0] = ((2, 20, "swk.py", 380, 24),)
+            elif mode == "python_cpu":
+                cpu_proc[0] += 0.2  # 10% > 2% during the 2 s probe
+            elif mode == "sw_cpu":
+                sw_cpu[0] += 0.5  # 25% > 10% during the 2 s probe
+        return True
+
+    monkeypatch.setattr(sw_instance_mod, "answers", fake_answers)
+
+    watch = sw_instance_mod.stall_watch(pid=3152, folder=tmp_path, stall_s=20.0, poll=5.0)
+    watch.tid = threading.get_ident()
+    monkeypatch.setattr(watch, "_stack_sig", lambda: sig[0])
+    monkeypatch.setattr(watch, "_sw_cpu", lambda: sw_cpu[0])
+    monkeypatch.setattr(watch, "_waiting_on_purpose", lambda: False)
+    monkeypatch.setattr(watch, "_working", lambda: False)
+    monkeypatch.setattr(watch, "_where", lambda: ([], "swk.py:350 Select2"))
+
+    # First 4 polls (20 s): enters _report() -> progress during answers() -> suppressed & reset!
+    # Next 4 polls (20 s): genuinely stuck -> enters _report() again -> writes 1 stall report!
+    watch._stop = _StepStop(mono_clock, max_polls=9)
+    watch._run()
+
+    assert probe_calls[0] == 2
+    assert len(watch.reports) == 1
+    assert len(list(tmp_path.glob("stall_*.txt"))) == 1
+    assert len((claims_dir / "runs.log").read_text(encoding="utf-8").splitlines()) == 1
+    assert len(said) == 1
+    assert "STALLED 20 s" in said[0]
 
 
 def test_dead_owner_and_mid_lookup_death_reject_reused_thread_id(sw_instance_mod, tmp_path, monkeypatch):

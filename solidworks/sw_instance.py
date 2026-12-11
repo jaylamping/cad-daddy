@@ -531,6 +531,9 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
         self.pid, self.folder, self.stall_s, self.poll = pid, Path(folder), stall_s, poll
         self.reports, self._stop = [], None
         self._owner = None
+        self._publish_lock = threading.RLock()
+        self._report_baseline = None
+        self._last_report_state = None
 
     def __enter__(self):
         if not self.stall_s:
@@ -544,10 +547,20 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
     def __exit__(self, *exc):
         if self._stop is not None:
             self._stop.set()
+        with self._publish_lock:
+            pass
 
     def _owner_alive(self):
         """True while the original watched thread is still alive (guards against thread-ID reuse)."""
         return self._owner is None or self._owner.is_alive()
+
+    def _stopped_or_dead(self):
+        """True once __exit__() has been requested or the original watched thread has exited."""
+        return (self._stop is not None and self._stop.is_set()) or not self._owner_alive()
+
+    def _script_cpu(self):
+        """Script's processor time: the process's less this thread's, or a report would read as progress."""
+        return time.process_time() - time.thread_time()
 
     def _owner_frame(self):
         """Current frame of the original watched thread, or None if the owner has exited.
@@ -613,33 +626,41 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
             frame = frame.f_back
         return tuple(sig)
 
-    def _run(self):
-        def cpu():  # the script's processor time: the process's less this thread's, or a report would read as progress
-            return time.process_time() - time.thread_time()
+    def _sample_progress(self, seen, at, seen_sw, last_sig):
+        """Sample script CPU, SolidWorks CPU, and watched-thread stack against a baseline.
 
+        Returns (progressed, sig, now, new_seen, new_sw_cpu).
+        """
         now = time.monotonic()
-        seen, at, since, told = cpu(), now, now, False
+        used = self._script_cpu() - seen
+        elapsed = max(0.0, now - at)
+        new_seen = seen + used
+        busy = used > 0.02 * elapsed
+        sw_now = self._sw_cpu()
+        sw_busy = (
+            sw_now is not None
+            and seen_sw is not None
+            and (sw_now - seen_sw) > 0.10 * elapsed
+        )
+        sig = self._stack_sig()
+        progressed = (sig is None) or busy or sw_busy or (sig != last_sig)
+        return progressed, sig, now, new_seen, sw_now
+
+    def _run(self):
+        now = time.monotonic()
+        seen, at, since, told = self._script_cpu(), now, now, False
         last_sig = self._stack_sig()
         seen_sw = self._sw_cpu()
         while not self._stop.wait(self.poll):
             try:
                 if not self._owner_alive():
                     break
-                used, now = cpu() - seen, time.monotonic()
-                elapsed = max(0.0, now - at)
-                seen, busy, at = seen + used, used > 0.02 * elapsed, now
-                sw_now = self._sw_cpu()
-                sw_busy = (
-                    sw_now is not None
-                    and seen_sw is not None
-                    and (sw_now - seen_sw) > 0.10 * elapsed
-                )
-                seen_sw = sw_now
-                sig = self._stack_sig()
+                progressed, sig, now, seen, seen_sw = self._sample_progress(seen, at, seen_sw, last_sig)
+                at = now
                 if sig is None:
                     last_sig, since, told = None, now, False
                     continue
-                if busy or sw_busy or sig != last_sig:  # the script or SolidWorks is making progress
+                if progressed:  # the script or SolidWorks is making progress
                     last_sig, since, told = sig, now, False
                     continue
                 idle = now - since
@@ -647,37 +668,42 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
                     continue
                 if self._waiting_on_purpose() or self._working():  # waiting on purpose, or SolidWorks is at work
                     since = time.monotonic()
-                    seen, at, seen_sw = cpu(), since, self._sw_cpu()
+                    seen, at, seen_sw = self._script_cpu(), since, self._sw_cpu()
                     continue
-                if self._stop.is_set() or not self._owner_alive():
+                if self._stopped_or_dead():
                     break
                 # _working() samples CPU for 1 s: re-check Python CPU, SolidWorks CPU, stack, and stop before reporting
-                now_after = time.monotonic()
-                used_after = cpu() - seen
-                elapsed_after = max(0.0, now_after - at)
-                seen, at = seen + used_after, now_after
-                busy_after = used_after > 0.02 * elapsed_after
-                sw_after = self._sw_cpu()
-                sw_busy_after = (
-                    sw_after is not None
-                    and seen_sw is not None
-                    and (sw_after - seen_sw) > 0.10 * elapsed_after
-                )
-                seen_sw = sw_after
-                sig_after = self._stack_sig()
-                if self._stop.is_set() or not self._owner_alive():
+                progressed, sig_after, now_after, seen, seen_sw = self._sample_progress(seen, at, seen_sw, last_sig)
+                at = now_after
+                if self._stopped_or_dead():
                     break
-                if sig_after is None or busy_after or sw_busy_after or sig_after != last_sig:
+                if progressed:
                     last_sig, since, told = sig_after, now_after, False
                     continue
+                self._report_baseline = (seen, at, seen_sw, last_sig)
+                self._last_report_state = None
+                try:
+                    reported = self._report(idle)
+                finally:
+                    self._report_baseline = None
+                if self._last_report_state is not None:
+                    last_sig, at, seen, seen_sw = self._last_report_state
+                    self._last_report_state = None
+                if reported is False:
+                    if self._stopped_or_dead():
+                        break
+                    since, told = at, False
+                    continue
                 told = True
-                self._report(idle)
             except Exception as ex:      # noqa: BLE001 - the watch must never be what breaks a job
                 _say(f'stall watch: {str(ex)[:120]}')
 
     def _report(self, idle):
-        if (self._stop is not None and self._stop.is_set()) or not self._owner_alive():
-            return
+        if self._stopped_or_dead():
+            return False
+        baseline = self._report_baseline
+        if baseline is None:
+            baseline = (self._script_cpu(), time.monotonic(), self._sw_cpu(), self._stack_sig())
         stack, where = self._where()
         wins = windows(self.pid)
         ans = answers(self.pid)
@@ -687,8 +713,12 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
         except OSError:
             hidden = ['(no hidden-window log)']
         held = _holds_solve_lock()
-        if (self._stop is not None and self._stop.is_set()) or not self._owner_alive():
-            return
+        if self._stopped_or_dead():
+            return False
+        progressed, sig_after, now_after, seen_after, sw_after = self._sample_progress(*baseline)
+        self._last_report_state = (sig_after, now_after, seen_after, sw_after)
+        if self._stopped_or_dead() or progressed:
+            return False
         path = self.folder / f'stall_{self.pid}_{time.strftime("%Y%m%d_%H%M%S")}.txt'
         text = '\n'.join(
             [f'{time.strftime("%Y-%m-%d %H:%M:%S %z")}  no progress for {idle:.0f} s at {where}',
@@ -699,25 +729,38 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
             + [f'  {c} | {t} | {v} | {e} | {k}' for c, t, v, e, k in wins]
             + ['', 'hidden-window log, newest last:'] + ['  ' + h for h in hidden]
             + ['', 'where the script stands:'] + [ln.rstrip() for ln in traceback.format_list(stack)])
-        try:
-            path.write_text(text + '\n', encoding='utf-8')
-        except OSError as ex:
-            path = f'(not written: {ex})'
-        self.reports.append(str(path))
-        try:                 # a job's five fields and the folder it ran in, where session() writes its runs
-            claims = Path(_claims().claims_dir())
-            claims.mkdir(parents=True, exist_ok=True)
-            with open(claims / 'runs.log', 'a', encoding='utf-8') as f:
-                f.write('\t'.join([time.strftime('%Y-%m-%d %H:%M:%S %z', time.localtime(time.time() - idle)), f'{idle:.0f} s',
-                                   ' '.join(Path(a).name for a in sys.argv) or '-', f'pid {self.pid}',
-                                   ' '.join(f'STALLED at {where}{"; HOLDS THE SOLVE LOCK" if held else ""}; report {path}'.split())[:300], os.getcwd()]) + '\n')
-        except Exception:    # noqa: BLE001 - the report file is written; a log line must not be what fails
-            pass
         dialogs = [(t, k) for c, t, _v, _e, k in wins if c == '#32770'] or 'none listed'
         disabled = any(not e for c, _t, _v, e, _k in wins if c.startswith('Afx:'))
-        _say(f'STALLED {idle:.0f} s at {where}; SolidWorks pid {self.pid} is idle'
-             + (', its main window disabled (a modal dialog holds it)' if disabled else '') + (f'; {held}' if held else '')
-             + f'; dialogs: {dialogs}; report: {path}')
+        runs_ts = time.strftime('%Y-%m-%d %H:%M:%S %z', time.localtime(time.time() - idle))
+        try:
+            claims = Path(_claims().claims_dir())
+        except Exception:    # noqa: BLE001 - a missing claims helper must not block report writing
+            claims = None
+        with self._publish_lock:
+            if self._stopped_or_dead():
+                return False
+            progressed, sig_pub, now_pub, seen_pub, sw_pub = self._sample_progress(*baseline)
+            self._last_report_state = (sig_pub, now_pub, seen_pub, sw_pub)
+            if self._stopped_or_dead() or progressed:
+                return False
+            try:
+                path.write_text(text + '\n', encoding='utf-8')
+            except OSError as ex:
+                path = f'(not written: {ex})'
+            self.reports.append(str(path))
+            if claims is not None:
+                try:                 # a job's five fields and the folder it ran in, where session() writes its runs
+                    claims.mkdir(parents=True, exist_ok=True)
+                    with open(claims / 'runs.log', 'a', encoding='utf-8') as f:
+                        f.write('\t'.join([runs_ts, f'{idle:.0f} s',
+                                           ' '.join(Path(a).name for a in sys.argv) or '-', f'pid {self.pid}',
+                                           ' '.join(f'STALLED at {where}{"; HOLDS THE SOLVE LOCK" if held else ""}; report {path}'.split())[:300], os.getcwd()]) + '\n')
+                except Exception:    # noqa: BLE001 - the report file is written; a log line must not be what fails
+                    pass
+            _say(f'STALLED {idle:.0f} s at {where}; SolidWorks pid {self.pid} is idle'
+                 + (', its main window disabled (a modal dialog holds it)' if disabled else '') + (f'; {held}' if held else '')
+                 + f'; dialogs: {dialogs}; report: {path}')
+            return True
 
 
 def _clear_journal_prompt(pid):
