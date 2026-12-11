@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import traceback
+import weakref
 from pathlib import Path
 
 import psutil
@@ -504,12 +505,196 @@ def _holds_solve_lock(path=None):
     return ""
 
 
+class _ProgressMonitor:
+    """Shared one-shot sys.monitoring (Python 3.12+) progress detector for stall_watch.
+
+    Arms local events only on the watched thread's currently sampled innermost code object and
+    clears them via set_local_events(tool_id, code, 0) on the first event when no other watched
+    thread relies on that code object. Never calls sys.monitoring.restart_events(), so other
+    monitoring tools in the process keep their DISABLE states untouched. Tracks code objects by
+    object identity (id(code) + weakref) so distinct code objects that compare equal never collide.
+    """
+
+    _EVENT_NAMES = ("PY_START", "PY_RESUME", "PY_RETURN", "PY_YIELD", "CALL", "LINE", "JUMP")
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._tool_id = None
+        self._ev_mask = 0
+        self._watches = {}  # tid -> frozenset[stall_watch] (copy-on-write for lock-free reads)
+        self._codes = {}  # id(code) -> (weakref.ref(code, cleanup), set[stall_watch])
+
+    def _ensure_tool_locked(self):
+        mon = getattr(sys, "monitoring", None)
+        if mon is None:
+            return None
+        if self._tool_id is not None:
+            return self._tool_id
+        evs = [getattr(mon.events, name) for name in self._EVENT_NAMES if hasattr(mon.events, name)]
+        if not evs:
+            return None
+        tool_id = None
+        for candidate in (4, 3, 2, 1, 5, 0):
+            if mon.get_tool(candidate) is not None:
+                continue
+            try:
+                mon.use_tool_id(candidate, "cad_stall_watch")
+                tool_id = candidate
+                break
+            except ValueError:
+                continue
+        if tool_id is None:
+            return None
+        mask = 0
+        for ev in evs:
+            mask |= ev
+            mon.register_callback(tool_id, ev, self._on_event)
+        self._tool_id = tool_id
+        self._ev_mask = mask
+        return tool_id
+
+    def _drop_watch_from_code_locked(self, watch, code_id):
+        if code_id is None:
+            return
+        entry = self._codes.get(code_id)
+        if entry is None:
+            return
+        ref, holders = entry
+        holders.discard(watch)
+        if not holders:
+            self._codes.pop(code_id, None)
+            code = ref()
+            mon = getattr(sys, "monitoring", None)
+            if code is not None and mon is not None and self._tool_id is not None:
+                try:
+                    mon.set_local_events(self._tool_id, code, 0)
+                except (ValueError, RuntimeError):
+                    pass
+
+    def _on_code_gc(self, code_id, ref):
+        with self._lock:
+            entry = self._codes.get(code_id)
+            if entry is not None and entry[0] is ref:
+                self._codes.pop(code_id, None)
+
+    def _on_event(self, code, offset, *rest):
+        tid = threading.get_ident()
+        watches = self._watches.get(tid)
+        if not watches:
+            return None
+        for w in watches:
+            w._progress_seq += 1
+        # Disarm this exact code object only when every watch relying on it belongs to `tid`.
+        # Non-blocking acquire avoids any deadlock risk with concurrent arm()/unregister() calls.
+        if self._lock.acquire(blocking=False):
+            try:
+                tool_id = self._tool_id
+                code_id = id(code)
+                entry = self._codes.get(code_id)
+                if tool_id is not None and entry is not None:
+                    ref, holders = entry
+                    if ref() is code and holders and all(getattr(w, "tid", None) == tid for w in holders):
+                        for w in list(holders):
+                            if w._armed_code_id == code_id:
+                                w._armed_code_id = None
+                        self._codes.pop(code_id, None)
+                        try:
+                            sys.monitoring.set_local_events(tool_id, code, 0)
+                        except (ValueError, RuntimeError):
+                            pass
+            finally:
+                self._lock.release()
+        return None
+
+    def register(self, watch):
+        tid = getattr(watch, "tid", None)
+        if tid is None:
+            return
+        with self._lock:
+            if self._ensure_tool_locked() is None:
+                return
+            self._watches = {
+                **self._watches,
+                tid: self._watches.get(tid, frozenset()) | {watch},
+            }
+
+    def arm(self, watch, code):
+        if code is None or getattr(watch, "tid", None) is None:
+            return
+        code_id = id(code)
+        with self._lock:
+            tool_id = self._tool_id
+            if tool_id is None:
+                return
+            old_id = watch._armed_code_id
+            if old_id is not None and old_id != code_id:
+                self._drop_watch_from_code_locked(watch, old_id)
+            entry = self._codes.get(code_id)
+            if entry is None or entry[0]() is not code:
+                ref = weakref.ref(code, lambda r, cid=code_id: self._on_code_gc(cid, r))
+                holders = set()
+                self._codes[code_id] = (ref, holders)
+            else:
+                _, holders = entry
+            holders.add(watch)
+            watch._armed_code_id = code_id
+            try:
+                sys.monitoring.set_local_events(tool_id, code, self._ev_mask)
+            except (ValueError, RuntimeError):
+                pass
+
+    def unregister(self, watch):
+        tid = getattr(watch, "tid", None)
+        with self._lock:
+            if tid is not None and tid in self._watches:
+                remaining = self._watches[tid] - {watch}
+                new_watches = dict(self._watches)
+                if remaining:
+                    new_watches[tid] = remaining
+                else:
+                    new_watches.pop(tid, None)
+                self._watches = new_watches
+            old_id = watch._armed_code_id
+            watch._armed_code_id = None
+            self._drop_watch_from_code_locked(watch, old_id)
+            mon = getattr(sys, "monitoring", None)
+            tool_id = self._tool_id
+            if not self._watches and mon is not None and tool_id is not None:
+                for ref, _holders in list(self._codes.values()):
+                    c = ref()
+                    if c is not None:
+                        try:
+                            mon.set_local_events(tool_id, c, 0)
+                        except (ValueError, RuntimeError):
+                            pass
+                self._codes.clear()
+                for name in self._EVENT_NAMES:
+                    ev = getattr(mon.events, name, None)
+                    if ev is not None:
+                        try:
+                            mon.register_callback(tool_id, ev, None)
+                        except (ValueError, RuntimeError):
+                            pass
+                try:
+                    mon.free_tool_id(tool_id)
+                except (ValueError, RuntimeError):
+                    pass
+                self._tool_id = None
+                self._ev_mask = 0
+
+
+_PROGRESS_MONITOR = _ProgressMonitor()
+_EXIT_PUBLISH_WAIT_S = 0.25  # bounded wait in __exit__ so normal writes finish without hanging on blocked I/O
+
+
 class stall_watch:  # noqa: N801 - reads as a verb at the call site
     """with stall_watch(pid, folder): write a report when this thread makes no progress while SolidWorks sits idle.
 
     A COM call has no timeout: when a hidden dialog holds the instance the script waits for ever and says nothing
     (the Welcome dialog under a first STEP import, 2026-11-15, found only by hand). The watch looks every few seconds at
-    the processor time this script has used; when the script has used next to none for stall_s seconds, is not
+    the processor time this script has used, the SolidWorks instance's CPU time, and whether the watched thread's call
+    stack has moved; when the script has used under 2% processor time, SolidWorks has used under a tenth of a core, and
+    the watched thread stayed at the same call stack for stall_s seconds, is not
     standing in a wait of its own (a sleep() loop, a child process, an event), and the instance is neither solving nor using a core (a long mesh
     or rebuild does), it writes stall_<pid>_<time>.txt into folder: where the script stands, the
     instance's windows and dialog texts, and the end of its hidden-window log. One report per stall, one log line, and
@@ -525,25 +710,86 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
     times slower (measured 2026-11-15).
     """
 
-    def __init__(self, pid, folder, stall_s=STALL_S, poll=5.0):
+    def __init__(self, pid, folder, stall_s=STALL_S, poll=5.0, exit_wait_s=_EXIT_PUBLISH_WAIT_S):
         self.pid, self.folder, self.stall_s, self.poll = pid, Path(folder), stall_s, poll
+        self._exit_wait_s = max(0.0, float(exit_wait_s))
         self.reports, self._stop = [], None
+        self._owner = None
+        self._publish_lock = threading.RLock()
+        self._exited = False
+        self._report_baseline = None
+        self._last_report_state = None
+        self._progress_seq = 0
+        self._armed_code_id = None
 
     def __enter__(self):
         if not self.stall_s:
             return self
-        self.tid = threading.get_ident()
+        self._owner = threading.current_thread()
+        self.tid = self._owner.ident
         self._stop = threading.Event()
+        self._exited = False
         threading.Thread(target=self._run, daemon=True).start()
         return self
 
     def __exit__(self, *exc):
         if self._stop is not None:
             self._stop.set()
+        acquired = self._publish_lock.acquire(timeout=self._exit_wait_s)
+        try:
+            self._exited = True
+        finally:
+            if acquired:
+                self._publish_lock.release()
+
+    def _owner_alive(self):
+        """True while the original watched thread is still alive (guards against thread-ID reuse)."""
+        return self._owner is None or self._owner.is_alive()
+
+    def _stopped_or_dead(self):
+        """True once __exit__() has been requested or the original watched thread has exited."""
+        return (self._stop is not None and self._stop.is_set()) or not self._owner_alive()
+
+    def _script_cpu(self):
+        """Script's processor time: the process's less this thread's, or a report would read as progress."""
+        return time.process_time() - time.thread_time()
+
+    def _arm_progress_probe(self):
+        """Arm the one-shot sys.monitoring probe on the watched thread's current innermost code object."""
+        tid = getattr(self, "tid", None)
+        if tid is None or tid == threading.get_ident():
+            return
+        frame = self._owner_frame()
+        if frame is None:
+            return
+        code = frame.f_code
+        del frame
+        _PROGRESS_MONITOR.arm(self, code)
+
+    def _owner_frame(self):
+        """Current frame of the original watched thread, or None if the owner has exited.
+
+        Checks owner liveness both before and after sys._current_frames() so an owner exit during lookup
+        cannot attribute a replacement thread's frame to this watch.
+        """
+        if not self._owner_alive():
+            return None
+        frame = sys._current_frames().get(self.tid)
+        if not self._owner_alive():
+            return None
+        return frame
+
+    def _sw_cpu(self):
+        """Cumulative user+system CPU seconds of the watched SolidWorks process, or None if unavailable."""
+        try:
+            t = psutil.Process(self.pid).cpu_times()
+            return float(t.user) + float(t.system)
+        except psutil.Error:
+            return None
 
     def _where(self):
         """(the watched thread's stack, the innermost line of it that is the script's own: file:line text)."""
-        frame = sys._current_frames().get(self.tid)
+        frame = self._owner_frame()
         stack = traceback.extract_stack(frame) if frame is not None else []
         lib = os.path.dirname(os.__file__)  # the standard library; win32com is in a site-packages
         own = [f for f in stack if not f.filename.startswith((lib, "<")) and "site-packages" not in f.filename] or stack
@@ -553,7 +799,7 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
         """True when the watched thread stands in a wait of the script's own making and not in a call into SolidWorks:
         its innermost frame is inside the standard library (subprocess, threading, queue, socket: a child process, an
         event, a lock) or is a line that calls sleep(. A COM call's innermost frame is win32com's, in site-packages."""
-        frame = sys._current_frames().get(self.tid)
+        frame = self._owner_frame()
         stack = traceback.extract_stack(frame) if frame is not None else []
         if not stack:
             return False
@@ -569,67 +815,191 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
         except psutil.Error:
             return False
 
-    def _run(self):
-        def cpu():  # the script's processor time: the process's less this thread's, or a report would read as progress
-            return time.process_time() - time.thread_time()
+    def _stack_sig(self):
+        """Compact identity of the watched thread's call stack, or None if the thread is gone.
 
-        seen, at, since, told = cpu(), time.time(), time.time(), False
-        while not self._stop.wait(self.poll):
-            try:
-                used, now = cpu() - seen, time.time()
-                seen, busy, at = seen + used, used > 0.02 * (now - at), now
-                if busy:  # the script is computing or making calls that come back
-                    since, told = now, False
-                    continue
-                idle = now - since
-                if idle < self.stall_s or told:
-                    continue
-                if self._waiting_on_purpose() or self._working():  # waiting on purpose, or SolidWorks is at work
-                    since = now
-                    continue
-                told = True
-                self._report(idle)
-            except Exception as ex:      # noqa: BLE001 - the watch must never be what breaks a job
-                _say(f'stall watch: {str(ex)[:120]}')
+        Stores only primitive values (no frame or code references) so polling never pins stack frames.
+        """
+        frame = self._owner_frame()
+        if frame is None:
+            return None
+        sig = []
+        while frame is not None:
+            code = frame.f_code
+            sig.append((id(frame), id(code), code.co_filename, code.co_firstlineno, frame.f_lasti))
+            frame = frame.f_back
+        return tuple(sig)
+
+    def _sample_progress(self, seen, at, seen_sw, last_sig, last_seq, *, check_solving=False):
+        """Sample script CPU, SolidWorks CPU, solver children, call stack, and one-shot probe progress.
+
+        Returns (progressed, sig, now, new_seen, new_sw_cpu, seq).
+        """
+        now = time.monotonic()
+        used = self._script_cpu() - seen
+        elapsed = max(0.0, now - at)
+        new_seen = seen + used
+        busy = used > 0.02 * elapsed
+        sw_now = self._sw_cpu()
+        sw_busy = (
+            sw_now is not None
+            and seen_sw is not None
+            and (sw_now - seen_sw) > 0.10 * elapsed
+        )
+        solving = check_solving and _solving(self.pid)
+        sig = self._stack_sig()
+        seq = self._progress_seq
+        progressed = (sig is None) or busy or sw_busy or solving or (seq != last_seq) or (sig != last_sig)
+        return progressed, sig, now, new_seen, sw_now, seq
+
+    def _run(self):
+        tid = getattr(self, "tid", None)
+        use_probe = tid is not None and tid != threading.get_ident()
+        if use_probe:
+            _PROGRESS_MONITOR.register(self)
+        try:
+            now = time.monotonic()
+            seen, at, since, told = self._script_cpu(), now, now, False
+            last_sig = self._stack_sig()
+            seen_sw = self._sw_cpu()
+            last_seq = self._progress_seq
+            if use_probe:
+                self._arm_progress_probe()
+            while not self._stop.wait(self.poll):
+                try:
+                    if not self._owner_alive():
+                        break
+                    progressed, sig, now, seen, seen_sw, seq = self._sample_progress(
+                        seen, at, seen_sw, last_sig, last_seq
+                    )
+                    at = now
+                    if sig is None:
+                        last_sig, last_seq, since, told = None, seq, now, False
+                        continue
+                    if progressed:  # the script or SolidWorks is making progress
+                        last_sig, last_seq, since, told = sig, seq, now, False
+                        if use_probe:
+                            self._arm_progress_probe()
+                        continue
+                    if use_probe and self._armed_code_id is None:
+                        self._arm_progress_probe()
+                    idle = now - since
+                    if idle < self.stall_s or told:
+                        continue
+                    if self._waiting_on_purpose() or self._working():  # waiting on purpose, or SolidWorks is at work
+                        since = time.monotonic()
+                        seen, at, seen_sw, last_seq = self._script_cpu(), since, self._sw_cpu(), self._progress_seq
+                        if use_probe:
+                            self._arm_progress_probe()
+                        continue
+                    if self._stopped_or_dead():
+                        break
+                    # _working() samples CPU for 1 s: re-check CPU, solver children, stack, probe, and stop before reporting
+                    progressed, sig_after, now_after, seen, seen_sw, seq_after = self._sample_progress(
+                        seen, at, seen_sw, last_sig, last_seq, check_solving=True
+                    )
+                    at = now_after
+                    if self._stopped_or_dead():
+                        break
+                    if progressed:
+                        last_sig, last_seq, since, told = sig_after, seq_after, now_after, False
+                        if use_probe:
+                            self._arm_progress_probe()
+                        continue
+                    self._report_baseline = (seen, at, seen_sw, last_sig, last_seq)
+                    self._last_report_state = None
+                    try:
+                        reported = self._report(idle)
+                    finally:
+                        self._report_baseline = None
+                    if self._last_report_state is not None:
+                        last_sig, at, seen, seen_sw, last_seq = self._last_report_state
+                        self._last_report_state = None
+                    if reported is False:
+                        if self._stopped_or_dead():
+                            break
+                        since, told = at, False
+                        if use_probe:
+                            self._arm_progress_probe()
+                        continue
+                    told = True
+                except Exception as ex:      # noqa: BLE001 - the watch must never be what breaks a job
+                    _say(f'stall watch: {str(ex)[:120]}')
+        finally:
+            if use_probe:
+                _PROGRESS_MONITOR.unregister(self)
 
     def _report(self, idle):
+        if self._stopped_or_dead() or self._exited:
+            return False
+        baseline = self._report_baseline
+        if baseline is None:
+            baseline = (self._script_cpu(), time.monotonic(), self._sw_cpu(), self._stack_sig(), self._progress_seq)
         stack, where = self._where()
         wins = windows(self.pid)
+        ans = answers(self.pid)
         try:
             with open(hider_log(self.pid), encoding='utf8') as f:
                 hidden = f.read().splitlines()[-30:]
         except OSError:
             hidden = ['(no hidden-window log)']
         held = _holds_solve_lock()
+        if self._stopped_or_dead() or self._exited:
+            return False
+        progressed, sig_after, now_after, seen_after, sw_after, seq_after = self._sample_progress(
+            *baseline, check_solving=True
+        )
+        self._last_report_state = (sig_after, now_after, seen_after, sw_after, seq_after)
+        if self._stopped_or_dead() or self._exited or progressed:
+            return False
         path = self.folder / f'stall_{self.pid}_{time.strftime("%Y%m%d_%H%M%S")}.txt'
         text = '\n'.join(
             [f'{time.strftime("%Y-%m-%d %H:%M:%S %z")}  no progress for {idle:.0f} s at {where}',
              f'script: {" ".join(sys.argv)}',
-             f'SolidWorks pid {self.pid}: answers {answers(self.pid)}, not solving, under a tenth of a core',
+             f'SolidWorks pid {self.pid}: answers {ans}, not solving, under a tenth of a core',
              held or 'this script does not hold the large-solve lock',
              '', 'windows (class | title | visible | enabled | dialog texts):']
             + [f'  {c} | {t} | {v} | {e} | {k}' for c, t, v, e, k in wins]
             + ['', 'hidden-window log, newest last:'] + ['  ' + h for h in hidden]
             + ['', 'where the script stands:'] + [ln.rstrip() for ln in traceback.format_list(stack)])
-        try:
-            path.write_text(text + '\n', encoding='utf-8')
-        except OSError as ex:
-            path = f'(not written: {ex})'
-        self.reports.append(str(path))
-        try:                 # a job's five fields and the folder it ran in, where session() writes its runs
-            claims = Path(_claims().claims_dir())
-            claims.mkdir(parents=True, exist_ok=True)
-            with open(claims / 'runs.log', 'a', encoding='utf-8') as f:
-                f.write('\t'.join([time.strftime('%Y-%m-%d %H:%M:%S %z', time.localtime(time.time() - idle)), f'{idle:.0f} s',
-                                   ' '.join(Path(a).name for a in sys.argv) or '-', f'pid {self.pid}',
-                                   ' '.join(f'STALLED at {where}{"; HOLDS THE SOLVE LOCK" if held else ""}; report {path}'.split())[:300], os.getcwd()]) + '\n')
-        except Exception:    # noqa: BLE001 - the report file is written; a log line must not be what fails
-            pass
         dialogs = [(t, k) for c, t, _v, _e, k in wins if c == '#32770'] or 'none listed'
         disabled = any(not e for c, _t, _v, e, _k in wins if c.startswith('Afx:'))
-        _say(f'STALLED {idle:.0f} s at {where}; SolidWorks pid {self.pid} is idle'
-             + (', its main window disabled (a modal dialog holds it)' if disabled else '') + (f'; {held}' if held else '')
-             + f'; dialogs: {dialogs}; report: {path}')
+        runs_ts = time.strftime('%Y-%m-%d %H:%M:%S %z', time.localtime(time.time() - idle))
+        try:
+            claims = Path(_claims().claims_dir())
+        except Exception:    # noqa: BLE001 - a missing claims helper must not block report writing
+            claims = None
+        with self._publish_lock:
+            if self._stopped_or_dead() or self._exited:
+                return False
+            progressed, sig_pub, now_pub, seen_pub, sw_pub, seq_pub = self._sample_progress(
+                *baseline, check_solving=True
+            )
+            self._last_report_state = (sig_pub, now_pub, seen_pub, sw_pub, seq_pub)
+            if self._stopped_or_dead() or self._exited or progressed:
+                return False
+            try:
+                path.write_text(text + '\n', encoding='utf-8')
+            except OSError as ex:
+                path = f'(not written: {ex})'
+            if self._exited:
+                return False
+            self.reports.append(str(path))
+            if claims is not None:
+                try:                 # a job's five fields and the folder it ran in, where session() writes its runs
+                    claims.mkdir(parents=True, exist_ok=True)
+                    with open(claims / 'runs.log', 'a', encoding='utf-8') as f:
+                        f.write('\t'.join([runs_ts, f'{idle:.0f} s',
+                                           ' '.join(Path(a).name for a in sys.argv) or '-', f'pid {self.pid}',
+                                           ' '.join(f'STALLED at {where}{"; HOLDS THE SOLVE LOCK" if held else ""}; report {path}'.split())[:300], os.getcwd()]) + '\n')
+                except Exception:    # noqa: BLE001 - the report file is written; a log line must not be what fails
+                    pass
+            if self._exited:
+                return False
+            _say(f'STALLED {idle:.0f} s at {where}; SolidWorks pid {self.pid} is idle'
+                 + (', its main window disabled (a modal dialog holds it)' if disabled else '') + (f'; {held}' if held else '')
+                 + f'; dialogs: {dialogs}; report: {path}')
+            return True
 
 
 def _clear_journal_prompt(pid):
