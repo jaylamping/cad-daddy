@@ -1,7 +1,7 @@
 """Cross-platform unit tests for stall_watch progress detection in solidworks/sw_instance.py.
 
-Loads solidworks/sw_instance.py with isolated stub modules when pywin32 is absent
-so tests run on macOS, Ubuntu CI, and Windows CI without polluting sys.modules or sys.path.
+Loads solidworks/sw_instance.py with isolated stub modules so tests run on macOS,
+Ubuntu CI, and Windows CI without polluting sys.modules or sys.path.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import time
 import types
 from pathlib import Path
 
+import psutil
 import pytest
 
 SW_INSTANCE_PATH = Path(__file__).resolve().parent / "sw_instance.py"
@@ -83,7 +84,7 @@ def _make_watch(sw_instance_mod, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     wall_clock = [1_700_000_000.0]
     mono_clock = [1000.0]
     cpu_proc = [10.0]
-    reports: list[float] = []
+    reports: list[tuple[float, float]] = []
 
     monkeypatch.setattr(sw_instance_mod.time, "time", lambda: wall_clock[0])
     monkeypatch.setattr(sw_instance_mod.time, "monotonic", lambda: mono_clock[0])
@@ -92,9 +93,10 @@ def _make_watch(sw_instance_mod, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
     watch = sw_instance_mod.stall_watch(pid=3152, folder=tmp_path, stall_s=stall_s, poll=poll)
     watch.tid = threading.get_ident()
+    monkeypatch.setattr(watch, "_sw_cpu", lambda: None)
     monkeypatch.setattr(watch, "_waiting_on_purpose", lambda: False)
     monkeypatch.setattr(watch, "_working", lambda: False)
-    monkeypatch.setattr(watch, "_report", lambda idle: reports.append(idle))
+    monkeypatch.setattr(watch, "_report", lambda idle: reports.append((mono_clock[0], idle)))
     return watch, mono_clock, wall_clock, cpu_proc, reports
 
 
@@ -136,30 +138,46 @@ def test_com_bound_script_advancing_across_calls_does_not_false_stall(sw_instanc
     assert reports == []
 
 
-def test_low_cpu_loop_with_aliased_frame_id_does_not_false_stall_and_rearms(sw_instance_mod, tmp_path, monkeypatch):
-    """Even when CPython reuses the exact same wrapper frame ID across calls and process CPU stays <2% per poll,
-    cumulative watched-thread CPU progress prevents false stalls and rearms after a genuine stall."""
+def test_aliased_frame_loop_with_active_solidworks_does_not_false_stall_and_rearms(sw_instance_mod, tmp_path, monkeypatch):
+    """When CPython reuses a wrapper frame ID and Python CPU stays <2%, SolidWorks CPU (>10% of a core)
+    across polls still suppresses false stalls and rearms after a genuine stall at exact timestamps."""
     watch, mono, _wall, cpu_proc, reports = _make_watch(sw_instance_mod, tmp_path, monkeypatch, stall_s=20.0, poll=5.0)
     aliased_sig = ((101, 201, "swk.py", 350, 42),)
-    thread_cpu = [1.0]
+    sw_cpu = [10.0]
 
     def on_poll(poll_idx: int):
-        # Polls 1..6: active low-CPU loop (3 ms/poll = 0.06% CPU) with identical aliased stack signature -> no stall.
-        # Polls 7..12: genuine hang (0 ms thread CPU, identical signature) -> 1st stall at poll 11 (20 s idle).
-        # Poll 13: hung call returns and runs 10 ms on watched thread, re-entering same aliased signature -> rearms.
-        # Polls 14..18: second genuine hang (0 ms thread CPU) -> 2nd stall at poll 17 (20 s idle).
-        if poll_idx <= 6:
+        # Polls 1..6 (t=1005..1030): SolidWorks doing 0.75 s CPU / 5 s poll (15% > 10%) -> resets `since` to 1030.
+        # Polls 7..12 (t=1035..1060): SolidWorks idle (0 s CPU), aliased stack -> 1st report at t=1050 (idle=20).
+        # Poll 13 (t=1065): SolidWorks resumes work (0.75 s CPU / 5 s poll) -> resets `since` to 1065 and rearms.
+        # Polls 14..18 (t=1070..1090): SolidWorks idle again -> 2nd report at t=1085 (idle=20).
+        if poll_idx <= 6 or poll_idx == 13:
             cpu_proc[0] += 0.003
-            thread_cpu[0] += 0.003
-        elif poll_idx == 13:
-            cpu_proc[0] += 0.010
-            thread_cpu[0] += 0.010
+            sw_cpu[0] += 0.75
 
     monkeypatch.setattr(watch, "_stack_sig", lambda: aliased_sig)
-    monkeypatch.setattr(watch, "_watched_thread_cpu", lambda: thread_cpu[0])
+    monkeypatch.setattr(watch, "_sw_cpu", lambda: sw_cpu[0])
     watch._stop = _StepStop(mono, max_polls=18, on_poll=on_poll)
     watch._run()
-    assert len(reports) == 2
+    assert reports == [(1050.0, 20.0), (1085.0, 20.0)]
+
+
+def test_stuck_native_call_with_low_rate_cpu_trickle_still_reports_at_stall_s(sw_instance_mod, tmp_path, monkeypatch):
+    """Tiny background CPU trickle (e.g. 6 ms/min inside a stuck STA COM call) with a frozen stack and
+    idle SolidWorks must not suppress stall detection."""
+    watch, mono, _wall, cpu_proc, reports = _make_watch(sw_instance_mod, tmp_path, monkeypatch, stall_s=180.0, poll=5.0)
+    frozen = ((101, 201, "inspect_steps.py", 44, 18),)
+    sw_cpu = [20.0]
+
+    def on_poll(poll_idx: int):
+        # 6 ms per minute = 0.5 ms per 5 s poll (0.01% Python CPU), SolidWorks <1% CPU.
+        cpu_proc[0] += 0.0005
+        sw_cpu[0] += 0.02
+
+    monkeypatch.setattr(watch, "_stack_sig", lambda: frozen)
+    monkeypatch.setattr(watch, "_sw_cpu", lambda: sw_cpu[0])
+    watch._stop = _StepStop(mono, max_polls=120, on_poll=on_poll)  # 600 s total
+    watch._run()
+    assert reports == [(1180.0, 180.0)]
 
 
 def test_stuck_com_call_with_frozen_stack_reports_stall_once(sw_instance_mod, tmp_path, monkeypatch):
@@ -167,11 +185,9 @@ def test_stuck_com_call_with_frozen_stack_reports_stall_once(sw_instance_mod, tm
     watch, mono, _wall, _cpu_proc, reports = _make_watch(sw_instance_mod, tmp_path, monkeypatch, stall_s=180.0, poll=5.0)
     frozen = ((101, 201, "swk.py", 350, 42),)
     monkeypatch.setattr(watch, "_stack_sig", lambda: frozen)
-    monkeypatch.setattr(watch, "_watched_thread_cpu", lambda: 2.5)
     watch._stop = _StepStop(mono, max_polls=50)  # 250 s frozen
     watch._run()
-    assert len(reports) == 1
-    assert reports[0] >= 180.0
+    assert reports == [(1180.0, 180.0)]
 
 
 def test_wall_clock_jump_does_not_affect_stall_detection(sw_instance_mod, tmp_path, monkeypatch):
@@ -186,23 +202,22 @@ def test_wall_clock_jump_does_not_affect_stall_detection(sw_instance_mod, tmp_pa
     monkeypatch.setattr(watch, "_stack_sig", lambda: frozen)
     watch._stop = _StepStop(mono, max_polls=6, on_poll=on_poll)
     watch._run()
-    assert len(reports) == 1
-    assert reports[0] == pytest.approx(20.0)
+    assert reports == [(1020.0, 20.0)]
 
 
 def test_recovery_after_stall_rearms_watch_for_subsequent_stall(sw_instance_mod, tmp_path, monkeypatch):
-    """After a hung call returns (stack changes), a later genuine stall is reported again."""
+    """After a hung call returns (stack changes), a later genuine stall is reported again at exact timestamps."""
     watch, mono, _wall, _cpu_proc, reports = _make_watch(sw_instance_mod, tmp_path, monkeypatch, stall_s=20.0, poll=5.0)
     sig = [(1, 10, "a.py", 10, 2)]
 
     def on_poll(poll_idx: int):
-        if poll_idx == 6:
-            sig[0] = (2, 20, "b.py", 30, 8)  # recovered and moved to a new call
+        if poll_idx == 6:  # t=1030: recovered and moved to a new call -> next stall at t=1050
+            sig[0] = (2, 20, "b.py", 30, 8)
 
     monkeypatch.setattr(watch, "_stack_sig", lambda: sig[0])
     watch._stop = _StepStop(mono, max_polls=12, on_poll=on_poll)
     watch._run()
-    assert len(reports) == 2
+    assert reports == [(1020.0, 20.0), (1050.0, 20.0)]
 
 
 def test_stack_movement_during_working_check_suppresses_report(sw_instance_mod, tmp_path, monkeypatch):
@@ -239,85 +254,122 @@ def test_cpu_progress_during_working_check_suppresses_report(sw_instance_mod, tm
     assert reports == []
 
 
-def test_thread_cpu_progress_during_working_check_suppresses_report(sw_instance_mod, tmp_path, monkeypatch):
-    """Watched-thread CPU progress during _working() suppresses reporting even under 2% process CPU and aliased stack."""
-    watch, mono, _wall, cpu_proc, reports = _make_watch(sw_instance_mod, tmp_path, monkeypatch, stall_s=20.0, poll=5.0)
+def test_solidworks_cpu_progress_during_working_check_suppresses_report(sw_instance_mod, tmp_path, monkeypatch):
+    """SolidWorks CPU progress during _working() suppresses reporting even when Python CPU is 0 and stack aliases."""
+    watch, mono, _wall, _cpu_proc, reports = _make_watch(sw_instance_mod, tmp_path, monkeypatch, stall_s=20.0, poll=5.0)
     aliased_sig = ((1, 10, "swk.py", 350, 12),)
-    tcpu = [3.0]
+    sw_cpu = [5.0]
 
     def fake_working() -> bool:
         mono[0] += 1.0
-        cpu_proc[0] += 0.01  # <2% of 1 s sample
-        tcpu[0] += 0.01  # >5 ms watched-thread CPU progress
+        sw_cpu[0] += 0.25  # 25% of a core during the 1 s sample
         return False
 
     monkeypatch.setattr(watch, "_stack_sig", lambda: aliased_sig)
-    monkeypatch.setattr(watch, "_watched_thread_cpu", lambda: tcpu[0])
+    monkeypatch.setattr(watch, "_sw_cpu", lambda: sw_cpu[0])
     monkeypatch.setattr(watch, "_working", fake_working)
     watch._stop = _StepStop(mono, max_polls=6)
     watch._run()
     assert reports == []
 
 
-def test_exit_during_working_or_recheck_cannot_publish_report(sw_instance_mod, tmp_path, monkeypatch):
-    """If __exit__ runs during _working() or the final stack re-check, no late stall report is emitted."""
+def test_exit_during_recheck_or_report_probe_suppresses_write_and_never_blocks(sw_instance_mod, tmp_path, monkeypatch):
+    """__exit__() must never block on a slow/hung _report() Windows probe, and stopping mid-probe suppresses output."""
+    watch = sw_instance_mod.stall_watch(pid=3152, folder=tmp_path, stall_s=20.0, poll=5.0)
+    watch.tid = threading.get_ident()
+    watch._stop = threading.Event()
+
+    entered_probe = threading.Event()
+    release_probe = threading.Event()
+    said: list[str] = []
+
+    def blocking_windows(_pid):
+        entered_probe.set()
+        release_probe.wait(5.0)
+        return []
+
+    monkeypatch.setattr(sw_instance_mod, "windows", blocking_windows)
+    monkeypatch.setattr(sw_instance_mod, "answers", lambda _pid: True)
+    monkeypatch.setattr(sw_instance_mod, "hider_log", lambda _pid: str(tmp_path / "missing.log"))
+    monkeypatch.setattr(sw_instance_mod, "_holds_solve_lock", lambda: "")
+    monkeypatch.setattr(sw_instance_mod, "_say", lambda *a: said.append(" ".join(str(x) for x in a)))
+
+    t = threading.Thread(target=watch._report, args=(180.0,), daemon=True)
+    t.start()
+    try:
+        assert entered_probe.wait(5.0)
+        t0 = time.monotonic()
+        watch.__exit__(None, None, None)
+        assert time.monotonic() - t0 < 0.2  # non-blocking even while _report() is blocked in windows()
+    finally:
+        release_probe.set()
+        t.join(5.0)
+
+    assert watch.reports == []
+    assert list(tmp_path.glob("stall_*.txt")) == []
+    assert said == []
+
+
+def test_dead_owner_and_mid_lookup_death_reject_reused_thread_id(sw_instance_mod, tmp_path, monkeypatch):
+    """Both an already-dead owner and an owner that dies mid-lookup reject any replacement thread reusing its ID."""
     watch, mono, _wall, _cpu_proc, reports = _make_watch(sw_instance_mod, tmp_path, monkeypatch, stall_s=20.0, poll=5.0)
-    sig = ((1, 10, "swk.py", 350, 12),)
-    stop = _StepStop(mono, max_polls=6)
-    watch._stop = stop
-    working_called = [False]
 
-    def fake_working() -> bool:
-        mono[0] += 1.0
-        working_called[0] = True
-        return False
+    class _ToggleThread:
+        def __init__(self, alive: bool):
+            self.alive = alive
 
-    def fake_stack_sig():
-        # Simulate __exit__() firing right during the post-_working() stack capture.
-        if working_called[0]:
-            watch.__exit__(None, None, None)
-        return sig
-
-    monkeypatch.setattr(watch, "_stack_sig", fake_stack_sig)
-    monkeypatch.setattr(watch, "_working", fake_working)
-    watch._run()
-    assert reports == []
-
-
-def test_dead_owner_thread_ignores_reused_thread_id(sw_instance_mod, tmp_path, monkeypatch):
-    """Once the original owner thread dies, a surviving watcher ignores any replacement thread reusing its ID."""
-    watch, mono, _wall, _cpu_proc, reports = _make_watch(sw_instance_mod, tmp_path, monkeypatch, stall_s=20.0, poll=5.0)
-
-    class _DeadThread:
         def is_alive(self) -> bool:
-            return False
+            return self.alive
 
-    watch._owner = _DeadThread()
-    watch.tid = threading.get_ident()  # ID is present in sys._current_frames(), simulating thread-ID reuse
-    watch._native_tid = 12345
+    # Case 1: already dead before lookup.
+    watch._owner = _ToggleThread(False)
+    watch.tid = threading.get_ident()
+    assert watch._owner_frame() is None
     assert watch._stack_sig() is None
-    assert watch._watched_thread_cpu() is None
+    assert watch._where() == ([], "?")
+    assert watch._waiting_on_purpose() is False
 
+    # Case 2: alive before sys._current_frames(), dies during lookup while replacement frame exists under same tid.
+    owner = _ToggleThread(True)
+    watch._owner = owner
+    real_current_frames = sys._current_frames
+
+    def dying_current_frames():
+        frames = real_current_frames()
+        owner.alive = False
+        return frames
+
+    monkeypatch.setattr(sw_instance_mod.sys, "_current_frames", dying_current_frames)
+    assert watch._owner_frame() is None
+    owner.alive = True
+    assert watch._where() == ([], "?")
+    owner.alive = True
+    assert watch._stack_sig() is None
+    owner.alive = True
+    assert watch._waiting_on_purpose() is False
+
+    # Case 3: _run() exits without reporting when owner is dead.
+    owner.alive = False
     watch._stop = _StepStop(mono, max_polls=10)
     watch._run()
     assert reports == []
 
 
-def test_watched_thread_cpu_reads_matching_native_thread(sw_instance_mod, tmp_path, monkeypatch):
-    """_watched_thread_cpu() sums user_time + system_time only for the matching native thread ID."""
+def test_sw_cpu_reads_user_plus_system_and_handles_psutil_error(sw_instance_mod, tmp_path, monkeypatch):
+    """_sw_cpu() sums user + system CPU seconds for self.pid and returns None on psutil.Error."""
     watch = sw_instance_mod.stall_watch(pid=3152, folder=tmp_path, stall_s=0)
-    watch._native_tid = 4242
-
-    fake_threads = [
-        types.SimpleNamespace(id=1111, user_time=9.0, system_time=1.0),
-        types.SimpleNamespace(id=4242, user_time=0.25, system_time=0.125),
-    ]
     monkeypatch.setattr(
         sw_instance_mod.psutil,
         "Process",
-        lambda: types.SimpleNamespace(threads=lambda: fake_threads),
+        lambda pid: types.SimpleNamespace(cpu_times=lambda: types.SimpleNamespace(user=1.25, system=0.5)),
     )
-    assert watch._watched_thread_cpu() == pytest.approx(0.375)
+    assert watch._sw_cpu() == pytest.approx(1.75)
+
+    def _boom(_pid):
+        raise psutil.NoSuchProcess(_pid)
+
+    monkeypatch.setattr(sw_instance_mod.psutil, "Process", _boom)
+    assert watch._sw_cpu() is None
 
 
 def test_exited_watched_thread_does_not_report_stall(sw_instance_mod, tmp_path, monkeypatch):
