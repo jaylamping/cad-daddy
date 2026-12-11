@@ -509,8 +509,8 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
 
     A COM call has no timeout: when a hidden dialog holds the instance the script waits for ever and says nothing
     (the Welcome dialog under a first STEP import, 2026-11-15, found only by hand). The watch looks every few seconds at
-    the processor time this script has used and whether the watched thread's call stack has moved; when the script has
-    used next to no processor time and stayed at the exact same call stack for stall_s seconds, is not
+    the processor time this script has used, the watched thread's own CPU time, and whether the watched thread's call
+    stack has moved; when the script has made neither CPU nor stack progress for stall_s seconds, is not
     standing in a wait of its own (a sleep() loop, a child process, an event), and the instance is neither solving nor using a core (a long mesh
     or rebuild does), it writes stall_<pid>_<time>.txt into folder: where the script stands, the
     instance's windows and dialog texts, and the end of its hidden-window log. One report per stall, one log line, and
@@ -526,24 +526,50 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
     times slower (measured 2026-11-15).
     """
 
+    _THREAD_CPU_EPS = 0.005  # 5 ms of watched-thread CPU accrued since `since` proves forward progress
+
     def __init__(self, pid, folder, stall_s=STALL_S, poll=5.0):
         self.pid, self.folder, self.stall_s, self.poll = pid, Path(folder), stall_s, poll
         self.reports, self._stop = [], None
+        self._lock = threading.Lock()
+        self._owner = None
+        self._native_tid = None
 
     def __enter__(self):
         if not self.stall_s:
             return self
-        self.tid = threading.get_ident()
+        self._owner = threading.current_thread()
+        self.tid = self._owner.ident
+        self._native_tid = getattr(self._owner, "native_id", None)
         self._stop = threading.Event()
         threading.Thread(target=self._run, daemon=True).start()
         return self
 
     def __exit__(self, *exc):
-        if self._stop is not None:
-            self._stop.set()
+        with self._lock:
+            if self._stop is not None:
+                self._stop.set()
+
+    def _owner_alive(self):
+        """True while the original watched thread is still alive (guards against thread-ID reuse)."""
+        return self._owner is None or self._owner.is_alive()
+
+    def _watched_thread_cpu(self):
+        """Cumulative user+system CPU seconds of the watched thread alone, or None if unavailable."""
+        if self._native_tid is None or not self._owner_alive():
+            return None
+        try:
+            for t in psutil.Process().threads():
+                if t.id == self._native_tid:
+                    return float(t.user_time) + float(t.system_time)
+        except psutil.Error:
+            pass
+        return None
 
     def _where(self):
         """(the watched thread's stack, the innermost line of it that is the script's own: file:line text)."""
+        if not self._owner_alive():
+            return [], "?"
         frame = sys._current_frames().get(self.tid)
         stack = traceback.extract_stack(frame) if frame is not None else []
         lib = os.path.dirname(os.__file__)  # the standard library; win32com is in a site-packages
@@ -554,6 +580,8 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
         """True when the watched thread stands in a wait of the script's own making and not in a call into SolidWorks:
         its innermost frame is inside the standard library (subprocess, threading, queue, socket: a child process, an
         event, a lock) or is a line that calls sleep(. A COM call's innermost frame is win32com's, in site-packages."""
+        if not self._owner_alive():
+            return False
         frame = sys._current_frames().get(self.tid)
         stack = traceback.extract_stack(frame) if frame is not None else []
         if not stack:
@@ -575,6 +603,8 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
 
         Stores only primitive values (no frame or code references) so polling never pins stack frames.
         """
+        if not self._owner_alive():
+            return None
         frame = sys._current_frames().get(self.tid)
         if frame is None:
             return None
@@ -589,35 +619,65 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
         def cpu():  # the script's processor time: the process's less this thread's, or a report would read as progress
             return time.process_time() - time.thread_time()
 
-        seen, at, since, told = cpu(), time.monotonic(), time.monotonic(), False
+        now = time.monotonic()
+        seen, at, since, told = cpu(), now, now, False
         last_sig = self._stack_sig()
+        since_tcpu = self._watched_thread_cpu()
         while not self._stop.wait(self.poll):
             try:
+                if not self._owner_alive():
+                    break
                 used, now = cpu() - seen, time.monotonic()
                 elapsed = max(0.0, now - at)
                 seen, busy, at = seen + used, used > 0.02 * elapsed, now
                 sig = self._stack_sig()
+                tcpu = self._watched_thread_cpu()
                 if sig is None:
-                    last_sig, since, told = None, now, False
+                    last_sig, since_tcpu, since, told = None, tcpu, now, False
                     continue
-                if busy or sig != last_sig:  # the script is computing or making calls that come back
-                    last_sig, since, told = sig, now, False
+                tcpu_moved = (
+                    tcpu is not None
+                    and since_tcpu is not None
+                    and (tcpu - since_tcpu) > self._THREAD_CPU_EPS
+                )
+                if busy or tcpu_moved or sig != last_sig:  # the script is computing or making calls that come back
+                    last_sig, since_tcpu, since, told = sig, tcpu, now, False
                     continue
+                if since_tcpu is None and tcpu is not None:
+                    since_tcpu = tcpu
                 idle = now - since
                 if idle < self.stall_s or told:
                     continue
                 if self._waiting_on_purpose() or self._working():  # waiting on purpose, or SolidWorks is at work
-                    since = now
+                    since = time.monotonic()
+                    since_tcpu = self._watched_thread_cpu()
+                    seen, at = cpu(), since
                     continue
-                if self._stop.is_set():
+                if self._stop.is_set() or not self._owner_alive():
                     break
-                # _working() samples CPU for 1 s: re-check in case the call already returned during that sample
+                # _working() samples CPU for 1 s: re-check CPU, watched-thread CPU, stack, and stop before reporting
+                now_after = time.monotonic()
+                used_after = cpu() - seen
+                elapsed_after = max(0.0, now_after - at)
+                seen, at = seen + used_after, now_after
+                busy_after = used_after > 0.02 * elapsed_after
                 sig_after = self._stack_sig()
-                if sig_after is None or sig_after != last_sig:
-                    last_sig, since, told = sig_after, time.monotonic(), False
+                tcpu_after = self._watched_thread_cpu()
+                tcpu_moved_after = (
+                    tcpu_after is not None
+                    and since_tcpu is not None
+                    and (tcpu_after - since_tcpu) > self._THREAD_CPU_EPS
+                )
+                if not self._owner_alive():
+                    break
+                if sig_after is None or busy_after or tcpu_moved_after or sig_after != last_sig:
+                    last_sig, since_tcpu, since, told = sig_after, tcpu_after, now_after, False
                     continue
-                told = True
-                self._report(idle)
+                with self._lock:
+                    if self._stop.is_set() or not self._owner_alive():
+                        break
+                    told = True
+                    self._report(idle)
             except Exception as ex:      # noqa: BLE001 - the watch must never be what breaks a job
                 _say(f'stall watch: {str(ex)[:120]}')
 
