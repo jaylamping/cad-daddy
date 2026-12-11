@@ -509,20 +509,20 @@ class _ProgressMonitor:
     """Shared one-shot sys.monitoring (Python 3.12+) progress detector for stall_watch.
 
     Arms local events only on the watched thread's currently sampled innermost code object and
-    immediately disables them (sys.monitoring.DISABLE) on the first event from that thread, keeping
-    steady-state overhead near zero while detecting repeated same-site calls even when CPython
-    reuses frame IDs.
+    clears them via set_local_events(tool_id, code, 0) on the first event when no other watched
+    thread relies on that code object. Never calls sys.monitoring.restart_events(), so other
+    monitoring tools in the process keep their DISABLE states untouched. Tracks code objects by
+    object identity (id(code) + weakref) so distinct code objects that compare equal never collide.
     """
 
     _EVENT_NAMES = ("PY_START", "PY_RESUME", "PY_RETURN", "PY_YIELD", "CALL", "LINE", "JUMP")
 
     def __init__(self):
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._tool_id = None
         self._ev_mask = 0
-        self._watches = {}  # tid -> frozenset[stall_watch] (copy-on-write for lock-free callback)
-        self._code_refs = weakref.WeakKeyDictionary()  # code -> set[stall_watch]
-        self._shared_codes = frozenset()  # codes armed by >1 distinct tid (copy-on-write)
+        self._watches = {}  # tid -> frozenset[stall_watch] (copy-on-write for lock-free reads)
+        self._codes = {}  # id(code) -> (weakref.ref(code, cleanup), set[stall_watch])
 
     def _ensure_tool_locked(self):
         mon = getattr(sys, "monitoring", None)
@@ -553,20 +553,57 @@ class _ProgressMonitor:
         self._ev_mask = mask
         return tool_id
 
-    def _rebuild_shared_codes_locked(self):
-        self._shared_codes = frozenset(
-            c for c, holders in self._code_refs.items()
-            if len({w.tid for w in holders if getattr(w, "tid", None) is not None}) > 1
-        )
+    def _drop_watch_from_code_locked(self, watch, code_id):
+        if code_id is None:
+            return
+        entry = self._codes.get(code_id)
+        if entry is None:
+            return
+        ref, holders = entry
+        holders.discard(watch)
+        if not holders:
+            self._codes.pop(code_id, None)
+            code = ref()
+            mon = getattr(sys, "monitoring", None)
+            if code is not None and mon is not None and self._tool_id is not None:
+                try:
+                    mon.set_local_events(self._tool_id, code, 0)
+                except (ValueError, RuntimeError):
+                    pass
+
+    def _on_code_gc(self, code_id, ref):
+        with self._lock:
+            entry = self._codes.get(code_id)
+            if entry is not None and entry[0] is ref:
+                self._codes.pop(code_id, None)
 
     def _on_event(self, code, offset, *rest):
-        watches = self._watches.get(threading.get_ident())
+        tid = threading.get_ident()
+        watches = self._watches.get(tid)
         if not watches:
             return None
         for w in watches:
             w._progress_seq += 1
-        if code not in self._shared_codes:
-            return sys.monitoring.DISABLE
+        # Disarm this exact code object only when every watch relying on it belongs to `tid`.
+        # Non-blocking acquire avoids any deadlock risk with concurrent arm()/unregister() calls.
+        if self._lock.acquire(blocking=False):
+            try:
+                tool_id = self._tool_id
+                code_id = id(code)
+                entry = self._codes.get(code_id)
+                if tool_id is not None and entry is not None:
+                    ref, holders = entry
+                    if ref() is code and holders and all(getattr(w, "tid", None) == tid for w in holders):
+                        for w in list(holders):
+                            if w._armed_code_id == code_id:
+                                w._armed_code_id = None
+                        self._codes.pop(code_id, None)
+                        try:
+                            sys.monitoring.set_local_events(tool_id, code, 0)
+                        except (ValueError, RuntimeError):
+                            pass
+            finally:
+                self._lock.release()
         return None
 
     def register(self, watch):
@@ -584,32 +621,25 @@ class _ProgressMonitor:
     def arm(self, watch, code):
         if code is None or getattr(watch, "tid", None) is None:
             return
+        code_id = id(code)
         with self._lock:
             tool_id = self._tool_id
             if tool_id is None:
                 return
-            mon = sys.monitoring
-            old_code = watch._armed_code_ref() if watch._armed_code_ref is not None else None
-            if old_code is not None and old_code is not code:
-                holders = self._code_refs.get(old_code)
-                if holders is not None:
-                    holders.discard(watch)
-                    if not holders:
-                        self._code_refs.pop(old_code, None)
-                        try:
-                            mon.set_local_events(tool_id, old_code, 0)
-                        except (ValueError, RuntimeError):
-                            pass
-            holders = self._code_refs.get(code)
-            if holders is None:
+            old_id = watch._armed_code_id
+            if old_id is not None and old_id != code_id:
+                self._drop_watch_from_code_locked(watch, old_id)
+            entry = self._codes.get(code_id)
+            if entry is None or entry[0]() is not code:
+                ref = weakref.ref(code, lambda r, cid=code_id: self._on_code_gc(cid, r))
                 holders = set()
-                self._code_refs[code] = holders
+                self._codes[code_id] = (ref, holders)
+            else:
+                _, holders = entry
             holders.add(watch)
-            watch._armed_code_ref = weakref.ref(code)
-            self._rebuild_shared_codes_locked()
+            watch._armed_code_id = code_id
             try:
-                mon.set_local_events(tool_id, code, self._ev_mask)
-                mon.restart_events()
+                sys.monitoring.set_local_events(tool_id, code, self._ev_mask)
             except (ValueError, RuntimeError):
                 pass
 
@@ -624,29 +654,20 @@ class _ProgressMonitor:
                 else:
                     new_watches.pop(tid, None)
                 self._watches = new_watches
+            old_id = watch._armed_code_id
+            watch._armed_code_id = None
+            self._drop_watch_from_code_locked(watch, old_id)
             mon = getattr(sys, "monitoring", None)
             tool_id = self._tool_id
-            old_code = watch._armed_code_ref() if watch._armed_code_ref is not None else None
-            watch._armed_code_ref = None
-            if old_code is not None:
-                holders = self._code_refs.get(old_code)
-                if holders is not None:
-                    holders.discard(watch)
-                    if not holders:
-                        self._code_refs.pop(old_code, None)
-                        if mon is not None and tool_id is not None:
-                            try:
-                                mon.set_local_events(tool_id, old_code, 0)
-                            except (ValueError, RuntimeError):
-                                pass
             if not self._watches and mon is not None and tool_id is not None:
-                for c in list(self._code_refs.keys()):
-                    try:
-                        mon.set_local_events(tool_id, c, 0)
-                    except (ValueError, RuntimeError):
-                        pass
-                self._code_refs.clear()
-                self._shared_codes = frozenset()
+                for ref, _holders in list(self._codes.values()):
+                    c = ref()
+                    if c is not None:
+                        try:
+                            mon.set_local_events(tool_id, c, 0)
+                        except (ValueError, RuntimeError):
+                            pass
+                self._codes.clear()
                 for name in self._EVENT_NAMES:
                     ev = getattr(mon.events, name, None)
                     if ev is not None:
@@ -660,8 +681,6 @@ class _ProgressMonitor:
                     pass
                 self._tool_id = None
                 self._ev_mask = 0
-            else:
-                self._rebuild_shared_codes_locked()
 
 
 _PROGRESS_MONITOR = _ProgressMonitor()
@@ -701,7 +720,7 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
         self._report_baseline = None
         self._last_report_state = None
         self._progress_seq = 0
-        self._armed_code_ref = None
+        self._armed_code_id = None
 
     def __enter__(self):
         if not self.stall_s:
@@ -862,7 +881,7 @@ class stall_watch:  # noqa: N801 - reads as a verb at the call site
                         if use_probe:
                             self._arm_progress_probe()
                         continue
-                    if use_probe and (self._armed_code_ref is None or self._armed_code_ref() is None):
+                    if use_probe and self._armed_code_id is None:
                         self._arm_progress_probe()
                     idle = now - since
                     if idle < self.stall_s or told:

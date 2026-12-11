@@ -818,3 +818,177 @@ def test_wait_until_settled_in_times_out_even_with_frozen_monotonic(sw_instance_
     with pytest.raises(AssertionError, match="did not settle"):
         _wait_until_settled_in(watch, "nonexistent_frame_name", timeout=0.05)
     assert _REAL_MONOTONIC() - t0 < 1.0
+
+
+@pytest.mark.skipif(not hasattr(sys, "monitoring"), reason="requires sys.monitoring (Python 3.12+)")
+def test_concurrent_watch_executing_other_threads_wrapper_does_not_suppress_progress(
+    sw_instance_mod, tmp_path, monkeypatch
+):
+    """When a second watched thread executes thread 1's monitored wrapper, it must not disable thread 1's events."""
+    watch1, mono, _wall, _cpu_proc, reports = _make_watch(sw_instance_mod, tmp_path, monkeypatch, stall_s=20.0, poll=5.0)
+    monkeypatch.setattr(watch1, "_sw_cpu", lambda: 10.0)
+
+    r1, w1 = os.pipe()
+    r2, w2 = os.pipe()
+    in_call1 = threading.Event()
+    done1 = threading.Event()
+    t2_ready = threading.Event()
+    t2_step = threading.Event()
+    t2_stepped = threading.Event()
+    t2_quit = threading.Event()
+    tid1_box: list[int] = []
+    tid2_box: list[int] = []
+
+    def shared_wrapper(fd: int, notify: threading.Event | None) -> bytes:
+        if notify is not None:
+            notify.set()
+        return os.read(fd, 1)
+
+    def worker1():
+        tid1_box.append(threading.get_ident())
+        while True:
+            data = shared_wrapper(r1, in_call1)
+            done1.set()
+            if data == b"q" or not data:
+                break
+
+    def worker2():
+        tid2_box.append(threading.get_ident())
+        t2_ready.set()
+        while t2_step.wait(5.0):
+            t2_step.clear()
+            if t2_quit.is_set():
+                break
+            shared_wrapper(r2, None)
+            t2_stepped.set()
+
+    t1 = threading.Thread(target=worker1, daemon=True)
+    t2 = threading.Thread(target=worker2, daemon=True)
+    t1.start()
+    t2.start()
+    watch2 = sw_instance_mod.stall_watch(pid=3153, folder=tmp_path, stall_s=20.0, poll=5.0)
+    try:
+        assert in_call1.wait(5.0)
+        assert t2_ready.wait(5.0)
+        watch1.tid = tid1_box[0]
+        watch1._owner = t1
+        watch2.tid = tid2_box[0]
+        watch2._owner = t2
+        _wait_until_settled_in(watch1, "shared_wrapper", require_wait=False)
+
+        # Register watch2 as an active concurrent watch armed on a DIFFERENT code object (worker2),
+        # then have worker2 execute shared_wrapper on every poll before worker1 completes its call.
+        sw_instance_mod._PROGRESS_MONITOR.register(watch2)
+        sw_instance_mod._PROGRESS_MONITOR.arm(watch2, worker2.__code__)
+
+        def on_poll(_poll_idx: int):
+            t2_stepped.clear()
+            os.write(w2, b"x")
+            t2_step.set()
+            assert t2_stepped.wait(5.0)
+
+            in_call1.clear()
+            done1.clear()
+            os.write(w1, b"x")
+            assert done1.wait(5.0)
+            assert in_call1.wait(5.0)
+            _wait_until_settled_in(watch1, "shared_wrapper", require_wait=False)
+
+        watch1._stop = _StepStop(mono, max_polls=8, on_poll=on_poll)
+        watch1._run()
+        assert reports == []
+    finally:
+        sw_instance_mod._PROGRESS_MONITOR.unregister(watch2)
+        t2_quit.set()
+        t2_step.set()
+        for wfd in (w1, w2):
+            try:
+                os.write(wfd, b"q")
+            except OSError:
+                pass
+        t1.join(5.0)
+        t2.join(5.0)
+        for fd in (r1, w1, r2, w2):
+            os.close(fd)
+
+
+@pytest.mark.skipif(not hasattr(sys, "monitoring"), reason="requires sys.monitoring (Python 3.12+)")
+def test_equal_distinct_code_objects_do_not_leave_stale_monitoring_events(sw_instance_mod, tmp_path):
+    """Two distinct code objects that compare equal must both be disarmed on unregister so a later tool
+    acquiring the freed tool_id receives zero stale events."""
+    src = "def f():\n    x = 1\n    return x + 1\n"
+    ns1: dict = {}
+    ns2: dict = {}
+    exec(compile(src, "<eq_probe>", "exec"), ns1)
+    exec(compile(src, "<eq_probe>", "exec"), ns2)
+    f1, f2 = ns1["f"], ns2["f"]
+    assert f1.__code__ == f2.__code__ and f1.__code__ is not f2.__code__
+
+    mon_mgr = sw_instance_mod._PROGRESS_MONITOR
+    w1 = sw_instance_mod.stall_watch(pid=3152, folder=tmp_path, stall_s=0)
+    w2 = sw_instance_mod.stall_watch(pid=3153, folder=tmp_path, stall_s=0)
+    w1.tid, w2.tid = 10001, 10002
+    mon_mgr.register(w1)
+    mon_mgr.register(w2)
+    tool_id = mon_mgr._tool_id
+    assert tool_id is not None
+    try:
+        mon_mgr.arm(w1, f1.__code__)
+        mon_mgr.arm(w2, f2.__code__)
+    finally:
+        mon_mgr.unregister(w1)
+        mon_mgr.unregister(w2)
+
+    assert mon_mgr._tool_id is None
+    stale_hits: list[tuple] = []
+    mon = sys.monitoring
+    mon.use_tool_id(tool_id, "reused_tool_check")
+    try:
+        mon.register_callback(tool_id, mon.events.LINE, lambda c, off: stale_hits.append((id(c), off)) or None)
+        assert f1() == 2
+        assert f2() == 2
+        assert stale_hits == []
+    finally:
+        mon.register_callback(tool_id, mon.events.LINE, None)
+        mon.free_tool_id(tool_id)
+
+
+@pytest.mark.skipif(not hasattr(sys, "monitoring"), reason="requires sys.monitoring (Python 3.12+)")
+def test_rearming_progress_probe_does_not_reactivate_other_tools_disabled_events(sw_instance_mod, tmp_path):
+    """Arming/rearming _PROGRESS_MONITOR must never call restart_events() or reactivate another tool's DISABLE."""
+    mon = sys.monitoring
+    other_id = next((i for i in (3, 4, 2, 1, 5, 0) if mon.get_tool(i) is None), None)
+    assert other_id is not None
+
+    def other_fn():
+        a = 1
+        return a + 2
+
+    def target_fn():
+        b = 3
+        return b + 4
+
+    other_hits: list[int] = []
+    mon.use_tool_id(other_id, "other_disabled_tool")
+    w = sw_instance_mod.stall_watch(pid=3152, folder=tmp_path, stall_s=0)
+    w.tid = 10003
+    try:
+        mon.register_callback(other_id, mon.events.LINE, lambda _c, off: other_hits.append(off) or mon.DISABLE)
+        mon.set_local_events(other_id, other_fn.__code__, mon.events.LINE)
+        assert other_fn() == 3
+        hits_after_disable = len(other_hits)
+        assert hits_after_disable > 0
+
+        sw_instance_mod._PROGRESS_MONITOR.register(w)
+        try:
+            sw_instance_mod._PROGRESS_MONITOR.arm(w, target_fn.__code__)
+            assert target_fn() == 7
+            sw_instance_mod._PROGRESS_MONITOR.arm(w, target_fn.__code__)
+            assert other_fn() == 3
+            assert len(other_hits) == hits_after_disable
+        finally:
+            sw_instance_mod._PROGRESS_MONITOR.unregister(w)
+    finally:
+        mon.set_local_events(other_id, other_fn.__code__, 0)
+        mon.register_callback(other_id, mon.events.LINE, None)
+        mon.free_tool_id(other_id)
