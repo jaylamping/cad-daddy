@@ -7,6 +7,7 @@ Ubuntu CI, and Windows CI without polluting sys.modules or sys.path.
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import tempfile
 import threading
@@ -18,6 +19,7 @@ import psutil
 import pytest
 
 SW_INSTANCE_PATH = Path(__file__).resolve().parent / "sw_instance.py"
+_REAL_MONOTONIC = time.monotonic
 
 
 @pytest.fixture()
@@ -100,18 +102,22 @@ def _make_watch(sw_instance_mod, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     return watch, mono_clock, wall_clock, cpu_proc, reports
 
 
-def _wait_until_settled_in(watch, expected_fn: str, timeout: float = 5.0) -> tuple:
-    """Wait until the watched thread's real stack is blocked in wait() under expected_fn and stable across two reads."""
-    deadline = time.monotonic() + timeout
+def _wait_until_settled_in(watch, expected_fn: str, timeout: float = 5.0, *, require_wait: bool = True) -> tuple:
+    """Wait until the watched thread's real stack is settled inside expected_fn across two reads.
+
+    Uses _REAL_MONOTONIC so tests that freeze time.monotonic cannot hang this helper's timeout.
+    """
+    deadline = _REAL_MONOTONIC() + timeout
     prev = None
-    while time.monotonic() < deadline:
+    while _REAL_MONOTONIC() < deadline:
         frame = sys._current_frames().get(watch.tid)
         names = []
         f = frame
         while f is not None:
             names.append(f.f_code.co_name)
             f = f.f_back
-        if expected_fn in names and "wait" in names:
+        del frame, f
+        if expected_fn in names and (not require_wait or "wait" in names):
             sig = watch._stack_sig()
             if sig is not None and sig == prev:
                 return sig
@@ -305,9 +311,9 @@ def test_exit_during_recheck_or_report_probe_suppresses_write_and_never_blocks(s
     t.start()
     try:
         assert entered_probe.wait(5.0)
-        t0 = time.monotonic()
+        t0 = _REAL_MONOTONIC()
         watch.__exit__(None, None, None)
-        assert time.monotonic() - t0 < 0.2  # non-blocking even while _report() is blocked in windows()
+        assert _REAL_MONOTONIC() - t0 < 0.2  # non-blocking even while _report() is blocked in windows()
     finally:
         release_probe.set()
         t.join(5.0)
@@ -349,9 +355,9 @@ def test_exit_during_report_formatting_suppresses_all_outputs_and_never_blocks(s
     t.start()
     try:
         assert entered_format.wait(5.0)
-        t0 = time.monotonic()
+        t0 = _REAL_MONOTONIC()
         watch.__exit__(None, None, None)
-        assert time.monotonic() - t0 < 0.2
+        assert _REAL_MONOTONIC() - t0 < 0.2
     finally:
         release_format.set()
         t.join(5.0)
@@ -425,15 +431,68 @@ def test_exit_during_report_publish_waits_so_no_output_occurs_after_exit(sw_inst
     assert (claims_dir / "runs.log").exists()
 
 
-@pytest.mark.parametrize("mode", ["stack", "python_cpu", "sw_cpu"])
+def test_exit_does_not_block_indefinitely_on_hung_report_io_and_suppresses_later_sinks(
+    sw_instance_mod, tmp_path, monkeypatch
+):
+    """If report file I/O hangs (e.g. blocked FIFO or stalled disk), __exit__() returns after its bounded wait
+    so job cleanup is never delayed indefinitely, and later sinks (runs.log, _say) are suppressed on unblock."""
+    claims_dir = tmp_path / "claims"
+    watch = sw_instance_mod.stall_watch(pid=3152, folder=tmp_path, stall_s=20.0, poll=5.0, exit_wait_s=0.1)
+    watch.tid = threading.get_ident()
+    watch._stop = threading.Event()
+
+    entered_write = threading.Event()
+    release_write = threading.Event()
+    said: list[str] = []
+
+    orig_write_text = Path.write_text
+
+    def hung_write_text(self_path, data, *args, **kwargs):
+        if self_path.parent == tmp_path and self_path.name.startswith("stall_"):
+            entered_write.set()
+            release_write.wait(5.0)
+        return orig_write_text(self_path, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", hung_write_text)
+    monkeypatch.setattr(watch, "_stack_sig", lambda: ((101, 201, "swk.py", 350, 42),))
+    monkeypatch.setattr(watch, "_sw_cpu", lambda: 10.0)
+    monkeypatch.setattr(sw_instance_mod, "_solving", lambda _pid: False)
+    monkeypatch.setattr(sw_instance_mod.time, "process_time", lambda: 10.0)
+    monkeypatch.setattr(sw_instance_mod.time, "thread_time", lambda: 0.0)
+    monkeypatch.setattr(sw_instance_mod, "windows", lambda _pid: [])
+    monkeypatch.setattr(sw_instance_mod, "answers", lambda _pid: True)
+    monkeypatch.setattr(sw_instance_mod, "hider_log", lambda _pid: str(tmp_path / "missing.log"))
+    monkeypatch.setattr(sw_instance_mod, "_holds_solve_lock", lambda: "")
+    monkeypatch.setattr(sw_instance_mod, "_claims", lambda: types.SimpleNamespace(claims_dir=lambda: str(claims_dir)))
+    monkeypatch.setattr(sw_instance_mod, "_say", lambda *a: said.append(" ".join(str(x) for x in a)))
+
+    report_thread = threading.Thread(target=watch._report, args=(180.0,), daemon=True)
+    report_thread.start()
+    try:
+        assert entered_write.wait(5.0)
+        t0 = _REAL_MONOTONIC()
+        watch.__exit__(None, None, None)
+        elapsed = _REAL_MONOTONIC() - t0
+        assert elapsed < 0.6  # bounded exit even while write_text remains blocked
+    finally:
+        release_write.set()
+        report_thread.join(5.0)
+
+    assert watch.reports == []
+    assert not (claims_dir / "runs.log").exists()
+    assert said == []
+
+
+@pytest.mark.parametrize("mode", ["stack", "python_cpu", "sw_cpu", "solving"])
 def test_progress_during_report_probes_suppresses_report_and_rearms(sw_instance_mod, tmp_path, monkeypatch, mode):
-    """If the blocked COM call returns and makes progress while windows()/answers() runs in _report(),
+    """If the blocked COM call returns, uses CPU, or spawns a solver while windows()/answers() runs in _report(),
     _report() aborts without writing/logging and _run() resets so a later genuine stall still reports."""
     claims_dir = tmp_path / "claims"
     wall_clock = [1_700_000_000.0]
     mono_clock = [1000.0]
     cpu_proc = [10.0]
     sw_cpu = [20.0]
+    solving = [False]
     sig = [((1, 10, "swk.py", 350, 12),)]
     said: list[str] = []
     probe_calls = [0]
@@ -442,6 +501,7 @@ def test_progress_during_report_probes_suppresses_report_and_rearms(sw_instance_
     monkeypatch.setattr(sw_instance_mod.time, "monotonic", lambda: mono_clock[0])
     monkeypatch.setattr(sw_instance_mod.time, "process_time", lambda: cpu_proc[0])
     monkeypatch.setattr(sw_instance_mod.time, "thread_time", lambda: 0.0)
+    monkeypatch.setattr(sw_instance_mod, "_solving", lambda _pid: solving[0])
     monkeypatch.setattr(sw_instance_mod, "windows", lambda _pid: [])
     monkeypatch.setattr(sw_instance_mod, "hider_log", lambda _pid: str(tmp_path / "missing.log"))
     monkeypatch.setattr(sw_instance_mod, "_holds_solve_lock", lambda: "")
@@ -458,7 +518,16 @@ def test_progress_during_report_probes_suppresses_report_and_rearms(sw_instance_
                 cpu_proc[0] += 0.2  # 10% > 2% during the 2 s probe
             elif mode == "sw_cpu":
                 sw_cpu[0] += 0.5  # 25% > 10% during the 2 s probe
+            elif mode == "solving":
+                solving[0] = True
+        else:
+            solving[0] = False
         return True
+
+    def on_poll(_poll_idx: int):
+        # After the solver-suppressed probe resets the watch, the solver finishes so the next stall is genuine.
+        if probe_calls[0] == 1 and solving[0]:
+            solving[0] = False
 
     monkeypatch.setattr(sw_instance_mod, "answers", fake_answers)
 
@@ -472,7 +541,7 @@ def test_progress_during_report_probes_suppresses_report_and_rearms(sw_instance_
 
     # First 4 polls (20 s): enters _report() -> progress during answers() -> suppressed & reset!
     # Next 4 polls (20 s): genuinely stuck -> enters _report() again -> writes 1 stall report!
-    watch._stop = _StepStop(mono_clock, max_polls=9)
+    watch._stop = _StepStop(mono_clock, max_polls=9, on_poll=on_poll)
     watch._run()
 
     assert probe_calls[0] == 2
@@ -645,3 +714,107 @@ def test_live_thread_advancing_between_calls_uses_real_stack_sig(sw_instance_mod
         go_b.set()
         done.set()
         t.join(5.0)
+
+
+@pytest.mark.skipif(not hasattr(sys, "monitoring"), reason="requires sys.monitoring (Python 3.12+)")
+def test_aliased_same_site_native_calls_with_zero_cpu_do_not_false_stall(sw_instance_mod, tmp_path, monkeypatch):
+    """Repeated native calls from the exact same aliased wrapper frame at 0% Python and SolidWorks CPU
+    must not trigger false STALLED reports (one-shot sys.monitoring detects each completed call)."""
+    watch, mono, _wall, _cpu_proc, reports = _make_watch(sw_instance_mod, tmp_path, monkeypatch, stall_s=20.0, poll=5.0)
+    monkeypatch.setattr(watch, "_sw_cpu", lambda: 10.0)  # 0% SolidWorks CPU
+
+    r_fd, w_fd = os.pipe()
+    in_call = threading.Event()
+    completed = threading.Event()
+    worker_tid: list[int] = []
+    seen_sigs: list[tuple] = []
+
+    def same_site_native_call() -> bytes:
+        in_call.set()
+        return os.read(r_fd, 1)
+
+    def worker():
+        worker_tid.append(threading.get_ident())
+        while True:
+            data = same_site_native_call()
+            completed.set()
+            if data == b"q" or not data:
+                break
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    try:
+        assert in_call.wait(5.0)
+        watch.tid = worker_tid[0]
+        watch._owner = t
+        seen_sigs.append(_wait_until_settled_in(watch, "same_site_native_call", require_wait=False))
+
+        def on_poll(_poll_idx: int):
+            # Complete one native call per poll and re-enter the exact same wrapper site.
+            in_call.clear()
+            completed.clear()
+            os.write(w_fd, b"x")
+            assert completed.wait(5.0)
+            assert in_call.wait(5.0)
+            seen_sigs.append(_wait_until_settled_in(watch, "same_site_native_call", require_wait=False))
+
+        watch._stop = _StepStop(mono, max_polls=8, on_poll=on_poll)  # 40 s total (> 20 s stall_s)
+        watch._run()
+        assert reports == []
+        # Confirm we actually exercised frame reuse (or at least repeated identical call sites).
+        assert len(seen_sigs) >= 2
+    finally:
+        try:
+            os.write(w_fd, b"q")
+        except OSError:
+            pass
+        t.join(5.0)
+        os.close(r_fd)
+        os.close(w_fd)
+
+
+def test_same_site_native_call_that_actually_hangs_still_reports_stall(sw_instance_mod, tmp_path, monkeypatch):
+    """With the one-shot sys.monitoring probe armed, a genuine hang inside a native call still reports at stall_s."""
+    watch, mono, _wall, _cpu_proc, reports = _make_watch(sw_instance_mod, tmp_path, monkeypatch, stall_s=20.0, poll=5.0)
+    monkeypatch.setattr(watch, "_sw_cpu", lambda: 10.0)
+
+    r_fd, w_fd = os.pipe()
+    in_call = threading.Event()
+    worker_tid: list[int] = []
+
+    def hung_native_call() -> bytes:
+        in_call.set()
+        return os.read(r_fd, 1)
+
+    def worker():
+        worker_tid.append(threading.get_ident())
+        hung_native_call()
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    try:
+        assert in_call.wait(5.0)
+        watch.tid = worker_tid[0]
+        watch._owner = t
+        _wait_until_settled_in(watch, "hung_native_call", require_wait=False)
+
+        watch._stop = _StepStop(mono, max_polls=6)  # 30 s genuinely hung (> 20 s stall_s)
+        watch._run()
+        assert reports == [(1020.0, 20.0)]
+    finally:
+        try:
+            os.write(w_fd, b"q")
+        except OSError:
+            pass
+        t.join(5.0)
+        os.close(r_fd)
+        os.close(w_fd)
+
+
+def test_wait_until_settled_in_times_out_even_with_frozen_monotonic(sw_instance_mod, tmp_path, monkeypatch):
+    """_wait_until_settled_in() uses the real monotonic clock so a frozen fake clock cannot hang CI."""
+    watch, _mono, _wall, _cpu_proc, _reports = _make_watch(sw_instance_mod, tmp_path, monkeypatch)
+    t0 = _REAL_MONOTONIC()
+    with pytest.raises(AssertionError, match="did not settle"):
+        _wait_until_settled_in(watch, "nonexistent_frame_name", timeout=0.05)
+    assert _REAL_MONOTONIC() - t0 < 1.0
